@@ -932,9 +932,10 @@ static void set_good_speed_feature_framesize_dependent(
   if (speed == 2) {
     const int low_q = get_mode_q_level(cpi) <= 96;
     if (is_480p_or_larger && low_q && is_lf_frame && !frame_is_intra_only(cm)) {
-      sf->winner_mode_sf.enable_winner_mode_for_tx_size_srch = 1;
       sf->tx_sf.tx_type_search.winner_mode_tx_type_pruning = 1;
     }
+    sf->winner_mode_sf.enable_winner_mode_for_tx_size_srch =
+        frame_is_intra_only(cm) ? 0 : 1;
   }
 
   if (speed >= 3) {
@@ -1421,6 +1422,11 @@ static void set_good_speed_features_framesize_independent(
         boosted ? 0 : (is_lf_frame ? 2 : 1);
     sf->winner_mode_sf.prune_winner_mode_eval_level =
         boosted ? 0 : (is_lf_frame ? 4 : 2);
+    sf->winner_mode_sf.enable_winner_mode_for_coeff_opt = 1;
+    sf->winner_mode_sf.enable_winner_mode_for_use_tx_domain_dist = 1;
+    sf->rd_sf.perform_coeff_opt =
+        boosted ? 3 : (is_boosted_arf2_bwd_type ? 5 : 6);
+    sf->winner_mode_sf.dc_blk_pred_level = boosted ? 0 : 2;
     sf->mv_sf.prune_mesh_search = PRUNE_MESH_SEARCH_LVL_1;
     // Use faster motion search on non-reference leaf frames.
     if (is_lf_frame) {
