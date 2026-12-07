@@ -947,6 +947,9 @@ static void set_good_speed_feature_framesize_dependent(
       sf->winner_mode_sf.enable_winner_mode_for_tx_size_srch = 1;
       sf->tx_sf.tx_type_search.winner_mode_tx_type_pruning = 1;
     }
+    if (is_lf_frame) {
+      sf->inter_sf.limit_txfm_eval_per_mode = 1;
+    }
   }
 
   if (speed >= 3) {
@@ -1449,13 +1452,21 @@ static void set_good_speed_features_framesize_independent(
     sf->winner_mode_sf.prune_winner_mode_eval_level =
         boosted ? 0 : (is_lf_frame ? 4 : 2);
     sf->mv_sf.prune_mesh_search = PRUNE_MESH_SEARCH_LVL_1;
-    // Use faster motion search on non-reference leaf frames.
+    // Use faster motion and transform search on non-reference leaf frames.
     if (is_lf_frame) {
       set_subpel_search_methods(sf->mv_sf.subpel_search_method,
                                 SUBPEL_TREE_PRUNED);
       sf->mv_sf.reduce_search_range_using_tpl = 2;
       if (get_mode_q_level(cpi) <= 96) {
         sf->mv_sf.warp_search_method = WARP_SEARCH_DIAMOND;
+      }
+      sf->winner_mode_sf.enable_winner_mode_for_coeff_opt = 1;
+      sf->rd_sf.perform_coeff_opt = 6;
+      set_txfm_rd_gate_level(sf->inter_sf.txfm_rd_gate_level, 2);
+      sf->inter_sf.inter_mode_txfm_breakout = 2;
+      sf->tx_sf.tx_type_search.fast_intra_tx_type_search = 1;
+      if (get_mode_q_level(cpi) <= 80) {
+        sf->winner_mode_sf.dc_blk_pred_level = 2;
       }
     }
     sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_TF] = SUBPEL_TREE;
