@@ -85,7 +85,7 @@ static const unsigned int
 // Index 1 and 2 are applicable when enable_winner_mode_for_coeff_opt speed
 // feature is ON
 // There are 7 levels with increasing speed, mapping to vertical indices.
-static const unsigned int coeff_opt_thresholds[9][MODE_EVAL_TYPES][2] = {
+static const unsigned int coeff_opt_thresholds[11][MODE_EVAL_TYPES][2] = {
   { { UINT_MAX, UINT_MAX }, { UINT_MAX, UINT_MAX }, { UINT_MAX, UINT_MAX } },
   { { 3200, UINT_MAX }, { 250, UINT_MAX }, { UINT_MAX, UINT_MAX } },
   { { 1728, UINT_MAX }, { 142, UINT_MAX }, { UINT_MAX, UINT_MAX } },
@@ -94,7 +94,9 @@ static const unsigned int coeff_opt_thresholds[9][MODE_EVAL_TYPES][2] = {
   { { 864, 97 }, { 142, 16 }, { UINT_MAX, UINT_MAX } },
   { { 432, 97 }, { 86, 16 }, { UINT_MAX, UINT_MAX } },
   { { 216, 25 }, { 86, 10 }, { UINT_MAX, UINT_MAX } },
-  { { 216, 25 }, { 0, 10 }, { UINT_MAX, UINT_MAX } }
+  { { 216, 25 }, { 0, 10 }, { UINT_MAX, UINT_MAX } },
+  { { 864, UINT_MAX }, { 432, UINT_MAX }, { UINT_MAX, UINT_MAX } },
+  { { 432, UINT_MAX }, { 216, UINT_MAX }, { UINT_MAX, UINT_MAX } }
 };
 
 // Transform size to be used for default, mode and winner mode evaluation
@@ -103,11 +105,12 @@ static const unsigned int coeff_opt_thresholds[9][MODE_EVAL_TYPES][2] = {
 // Index 1 and 2 are applicable when enable_winner_mode_for_tx_size_srch speed
 // feature is ON
 static const TX_SIZE_SEARCH_METHOD
-    tx_size_search_methods[4][MODE_EVAL_TYPES] = {
+    tx_size_search_methods[5][MODE_EVAL_TYPES] = {
       { USE_FULL_RD, USE_LARGESTALL, USE_FULL_RD },
       { USE_FAST_RD, USE_LARGESTALL, USE_FULL_RD },
       { USE_LARGESTALL, USE_LARGESTALL, USE_FULL_RD },
-      { USE_LARGESTALL, USE_LARGESTALL, USE_LARGESTALL }
+      { USE_LARGESTALL, USE_LARGESTALL, USE_LARGESTALL },
+      { USE_FULL_RD, USE_FAST_RD, USE_FULL_RD }
     };
 
 // Predict transform skip levels to be used for default, mode and winner mode
@@ -943,9 +946,18 @@ static void set_good_speed_feature_framesize_dependent(
 
   if (speed == 2) {
     const int low_q = get_mode_q_level(cpi) <= 96;
+    if (cpi->oxcf.txfm_cfg.enable_tx_size_search) {
+      sf->winner_mode_sf.tx_size_search_level = 0;
+      sf->tx_sf.refine_fast_tx_search_results = 1;
+    }
     if (is_480p_or_larger && low_q && is_lf_frame && !frame_is_intra_only(cm)) {
       sf->winner_mode_sf.enable_winner_mode_for_tx_size_srch = 1;
       sf->tx_sf.tx_type_search.winner_mode_tx_type_pruning = 1;
+    } else if (is_480p_or_larger && !boosted && !frame_is_intra_only(cm) &&
+               cpi->oxcf.txfm_cfg.enable_tx_size_search) {
+      sf->winner_mode_sf.enable_winner_mode_for_tx_size_srch = 1;
+      sf->winner_mode_sf.tx_size_search_level = 4;
+      sf->tx_sf.refine_fast_tx_search_results = 0;
     }
   }
 
@@ -1448,6 +1460,8 @@ static void set_good_speed_features_framesize_independent(
         boosted ? 0 : (is_lf_frame ? 2 : 1);
     sf->winner_mode_sf.prune_winner_mode_eval_level =
         boosted ? 0 : (is_lf_frame ? 4 : 2);
+    sf->winner_mode_sf.enable_winner_mode_for_coeff_opt = 1;
+    sf->rd_sf.perform_coeff_opt = is_boosted_arf2_bwd_type ? 9 : 10;
     sf->mv_sf.prune_mesh_search = PRUNE_MESH_SEARCH_LVL_1;
     // Use faster motion search on non-reference leaf frames.
     if (is_lf_frame) {
@@ -3054,6 +3068,12 @@ void av1_set_speed_features_framesize_dependent(AV1_COMP *cpi, int speed) {
                            cpi->oxcf.unit_test_cfg.motion_vector_unit_test,
                            sf->mv_sf.subpel_search_method);
 
+  assert(cpi->sf.winner_mode_sf.tx_size_search_level >= 0 &&
+         cpi->sf.winner_mode_sf.tx_size_search_level <= 4);
+  memcpy(cpi->winner_mode_params.tx_size_search_methods,
+         tx_size_search_methods[cpi->sf.winner_mode_sf.tx_size_search_level],
+         sizeof(cpi->winner_mode_params.tx_size_search_methods));
+
   // For multi-thread use case with row_mt enabled, cost update for a set of
   // SB rows is not desirable. Hence, the sf mv_cost_upd_level is set to
   // INTERNAL_COST_UPD_SBROW in such cases.
@@ -3184,7 +3204,7 @@ void av1_set_speed_features_framesize_independent(AV1_COMP *cpi, int speed) {
 
   // assert ensures that coeff_opt_thresholds is accessed correctly
   assert(cpi->sf.rd_sf.perform_coeff_opt >= 0 &&
-         cpi->sf.rd_sf.perform_coeff_opt < 9);
+         cpi->sf.rd_sf.perform_coeff_opt < 11);
   memcpy(winner_mode_params->coeff_opt_thresholds,
          &coeff_opt_thresholds[cpi->sf.rd_sf.perform_coeff_opt],
          sizeof(winner_mode_params->coeff_opt_thresholds));
@@ -3199,7 +3219,7 @@ void av1_set_speed_features_framesize_independent(AV1_COMP *cpi, int speed) {
 
   // assert ensures that tx_size_search_level is accessed correctly
   assert(cpi->sf.winner_mode_sf.tx_size_search_level >= 0 &&
-         cpi->sf.winner_mode_sf.tx_size_search_level <= 3);
+         cpi->sf.winner_mode_sf.tx_size_search_level <= 4);
   memcpy(winner_mode_params->tx_size_search_methods,
          tx_size_search_methods[cpi->sf.winner_mode_sf.tx_size_search_level],
          sizeof(winner_mode_params->tx_size_search_methods));
