@@ -946,6 +946,8 @@ static void set_good_speed_feature_framesize_dependent(
     if (is_480p_or_larger && low_q && is_lf_frame && !frame_is_intra_only(cm)) {
       sf->winner_mode_sf.enable_winner_mode_for_tx_size_srch = 1;
       sf->tx_sf.tx_type_search.winner_mode_tx_type_pruning = 1;
+    } else if (is_480p_or_larger && !boosted && !frame_is_intra_only(cm)) {
+      sf->tx_sf.tx_type_search.winner_mode_tx_type_pruning = 5;
     }
   }
 

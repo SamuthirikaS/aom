@@ -516,7 +516,8 @@ static inline int is_winner_mode_processing_enabled(const struct AV1_COMP *cpi,
   // TODO(any): Move block independent condition checks to frame level
   if (is_inter_block(mbmi)) {
     if (is_inter_mode(best_mode) &&
-        (sf->tx_sf.tx_type_search.fast_inter_tx_type_prob_thresh != INT_MAX) &&
+        (sf->tx_sf.tx_type_search.fast_inter_tx_type_prob_thresh != INT_MAX ||
+         sf->tx_sf.tx_type_search.winner_mode_tx_type_pruning >= 5) &&
         !cpi->oxcf.txfm_cfg.use_inter_dct_only)
       return 1;
   } else {
@@ -563,10 +564,12 @@ static inline void set_tx_type_prune(const SPEED_FEATURES *sf,
   txfm_params->prune_2d_txfm_mode = sf->tx_sf.tx_type_search.prune_2d_txfm_mode;
   if (!winner_mode_tx_type_pruning) return;
 
-  const int prune_mode[4][2] = { { TX_TYPE_PRUNE_3, TX_TYPE_PRUNE_0 },
+  const int prune_mode[5][2] = { { TX_TYPE_PRUNE_3, TX_TYPE_PRUNE_0 },
                                  { TX_TYPE_PRUNE_4, TX_TYPE_PRUNE_0 },
                                  { TX_TYPE_PRUNE_5, TX_TYPE_PRUNE_2 },
-                                 { TX_TYPE_PRUNE_5, TX_TYPE_PRUNE_3 } };
+                                 { TX_TYPE_PRUNE_5, TX_TYPE_PRUNE_3 },
+                                 { TX_TYPE_PRUNE_4, TX_TYPE_PRUNE_2 } };
+  assert(winner_mode_tx_type_pruning >= 1 && winner_mode_tx_type_pruning <= 5);
   txfm_params->prune_2d_txfm_mode =
       prune_mode[winner_mode_tx_type_pruning - 1][is_winner_mode];
 }
