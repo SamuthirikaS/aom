@@ -966,6 +966,10 @@ typedef struct PARTITION_SPEED_FEATURES {
   // Takes values 0 - 2, 0 indicating no penalty and higher level indicating
   // increased penalty.
   int split_partition_penalty_level;
+
+  // Prune HORZ / VERT rectangular partitions based on directional half-pair
+  // split depths of completed PARTITION_SPLIT sub-blocks.
+  bool prune_rect_with_split_depth;
 } PARTITION_SPEED_FEATURES;
 
 typedef struct MV_SPEED_FEATURES {

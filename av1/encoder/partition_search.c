@@ -90,6 +90,7 @@ void av1_reset_part_sf(PARTITION_SPEED_FEATURES *part_sf) {
   part_sf->reuse_best_prediction_for_part_ab = 0;
   part_sf->use_best_rd_for_pruning = 0;
   part_sf->skip_non_sq_part_based_on_none = 0;
+  part_sf->prune_rect_with_split_depth = false;
 }
 
 // Reset speed features that works for the baseline encoding, but
@@ -3849,6 +3850,21 @@ static inline void set_mode_cache_for_partition_ab(
   }
 }
 
+static int get_partition_depth(const PC_TREE *pc_tree, int depth) {
+  if (pc_tree == NULL || pc_tree->partitioning == PARTITION_NONE) {
+    return depth;
+  }
+  if (pc_tree->partitioning != PARTITION_SPLIT) {
+    return depth + 1;
+  }
+  int max_depth = depth + 1;
+  for (int i = 0; i < SUB_PARTITIONS_SPLIT; ++i) {
+    const int d = get_partition_depth(pc_tree->split[i], depth + 1);
+    if (d > max_depth) max_depth = d;
+  }
+  return max_depth;
+}
+
 // AB Partitions type search.
 static void ab_partitions_search(
     AV1_COMP *const cpi, ThreadData *td, TileDataEnc *tile_data,
@@ -4611,7 +4627,8 @@ static void split_partition_search(
     TokenExtra **tp, MACROBLOCK *x, PC_TREE *pc_tree,
     SIMPLE_MOTION_DATA_TREE *sms_tree, RD_SEARCH_MACROBLOCK_CONTEXT *x_ctx,
     PartitionSearchState *part_search_state, RD_STATS *best_rdc,
-    SB_MULTI_PASS_MODE multi_pass_mode, int64_t *part_split_rd) {
+    SB_MULTI_PASS_MODE multi_pass_mode, int64_t *part_split_rd,
+    bool *split_completed) {
   const AV1_COMMON *const cm = &cpi->common;
   PartitionBlkParams blk_params = part_search_state->part_blk_params;
   const CommonModeInfoParams *const mi_params = &cm->mi_params;
@@ -4714,6 +4731,9 @@ static void split_partition_search(
 
   // Calculate the total cost and update the best partition.
   *part_split_rd = sum_rdc.rdcost;
+  if (split_completed != NULL) {
+    *split_completed = (reached_last_index && sum_rdc.rdcost < INT64_MAX);
+  }
   if (reached_last_index && sum_rdc.rdcost < best_rdc->rdcost) {
     sum_rdc.rdcost = RDCOST(x->rdmult, sum_rdc.rate, sum_rdc.dist);
     const double penalty_factor = get_split_partition_penalty(
@@ -5943,9 +5963,10 @@ BEGIN_PARTITION_SEARCH:
 #endif
   // PARTITION_SPLIT search stage.
   int64_t part_split_rd = INT64_MAX;
+  bool split_completed = false;
   split_partition_search(cpi, td, tile_data, tp, x, pc_tree, sms_tree, &x_ctx,
                          &part_search_state, &best_rdc, multi_pass_mode,
-                         &part_split_rd);
+                         &part_split_rd, &split_completed);
 #if CONFIG_COLLECT_COMPONENT_TIMING
   end_timing(cpi, split_partition_search_time);
 #endif
@@ -5971,6 +5992,36 @@ BEGIN_PARTITION_SEARCH:
   // Prune partitions based on PARTITION_NONE and PARTITION_SPLIT.
   prune_partitions_after_split(cpi, x, sms_tree, &part_search_state, &best_rdc,
                                part_none_rd, part_split_rd);
+
+  // Prune HORZ / VERT partitions using directional half-pair split depths
+  // from completed PARTITION_SPLIT children.
+  if (cpi->sf.part_sf.prune_rect_with_split_depth &&
+      !part_search_state.terminate_partition_search &&
+      !x->must_find_valid_partition && bsize >= BLOCK_16X16 &&
+      split_completed && blk_params.has_rows && blk_params.has_cols &&
+      pc_tree->split[0] && pc_tree->split[1] && pc_tree->split[2] &&
+      pc_tree->split[3]) {
+    const int d0 = get_partition_depth(pc_tree->split[0], 0);
+    const int d1 = get_partition_depth(pc_tree->split[1], 0);
+    const int d2 = get_partition_depth(pc_tree->split[2], 0);
+    const int d3 = get_partition_depth(pc_tree->split[3], 0);
+    const int top_max = AOMMAX(d0, d1);
+    const int bot_max = AOMMAX(d2, d3);
+    const int left_max = AOMMAX(d0, d2);
+    const int right_max = AOMMAX(d1, d3);
+    const int max_depth = AOMMAX(top_max, bot_max);
+    const int sum_depth = d0 + d1 + d2 + d3;
+    if (max_depth >= 1) {
+      if ((top_max >= 1 && bot_max >= 1) ||
+          (max_depth >= 2 && sum_depth >= 3)) {
+        part_search_state.prune_rect_part[HORZ] = 1;
+      }
+      if ((left_max >= 1 && right_max >= 1) ||
+          (max_depth >= 2 && sum_depth >= 3)) {
+        part_search_state.prune_rect_part[VERT] = 1;
+      }
+    }
+  }
 #if CONFIG_COLLECT_COMPONENT_TIMING
   start_timing(cpi, rectangular_partition_search_time);
 #endif
