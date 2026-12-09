@@ -966,6 +966,14 @@ typedef struct PARTITION_SPEED_FEATURES {
   // Takes values 0 - 2, 0 indicating no penalty and higher level indicating
   // increased penalty.
   int split_partition_penalty_level;
+
+  // Prune rectangular, AB, and 4-way partitions based on the split depths of
+  // completed PARTITION_SPLIT sub-blocks.
+  // 0: disabled
+  // 1: prune HORZ/VERT, AB, and 4-way using directional half-pair split depths
+  // 2: level 1 plus prune rectangular partitions when NONE beats SPLIT and
+  //    all completed split children are unsplit (PARTITION_NONE)
+  int prune_rect_with_split_depth;
 } PARTITION_SPEED_FEATURES;
 
 typedef struct MV_SPEED_FEATURES {

@@ -90,6 +90,7 @@ void av1_reset_part_sf(PARTITION_SPEED_FEATURES *part_sf) {
   part_sf->reuse_best_prediction_for_part_ab = 0;
   part_sf->use_best_rd_for_pruning = 0;
   part_sf->skip_non_sq_part_based_on_none = 0;
+  part_sf->prune_rect_with_split_depth = 0;
 }
 
 // Reset speed features that works for the baseline encoding, but
@@ -3849,6 +3850,21 @@ static inline void set_mode_cache_for_partition_ab(
   }
 }
 
+static int get_partition_depth(const PC_TREE *pc_tree, int depth) {
+  if (pc_tree == NULL || pc_tree->partitioning == PARTITION_NONE) {
+    return depth;
+  }
+  if (pc_tree->partitioning != PARTITION_SPLIT) {
+    return depth + 1;
+  }
+  int max_depth = depth + 1;
+  for (int i = 0; i < SUB_PARTITIONS_SPLIT; ++i) {
+    const int d = get_partition_depth(pc_tree->split[i], depth + 1);
+    if (d > max_depth) max_depth = d;
+  }
+  return max_depth;
+}
+
 // AB Partitions type search.
 static void ab_partitions_search(
     AV1_COMP *const cpi, ThreadData *td, TileDataEnc *tile_data,
@@ -3856,7 +3872,8 @@ static void ab_partitions_search(
     PC_TREE *pc_tree, PartitionSearchState *part_search_state,
     RD_STATS *best_rdc, RD_RECT_PART_WIN_INFO *rect_part_win_info,
     int pb_source_variance, int ext_partition_allowed,
-    const AB_PART_TYPE start_type, const AB_PART_TYPE end_type) {
+    const int *ab_depth_prune, const AB_PART_TYPE start_type,
+    const AB_PART_TYPE end_type) {
   PartitionBlkParams blk_params = part_search_state->part_blk_params;
   const int mi_row = blk_params.mi_row;
   const int mi_col = blk_params.mi_col;
@@ -3871,6 +3888,11 @@ static void ab_partitions_search(
   av1_prune_ab_partitions(cpi, x, pc_tree, pb_source_variance, best_rdc->rdcost,
                           rect_part_win_info, ext_partition_allowed,
                           part_search_state, ab_partitions_allowed);
+  if (ab_depth_prune != NULL) {
+    for (int i = 0; i < NUM_AB_PARTS; ++i) {
+      if (ab_depth_prune[i]) ab_partitions_allowed[i] = 0;
+    }
+  }
 
   // Flags to indicate whether the mode search is done.
   const int is_ctx_ready[NUM_AB_PARTS][2] = {
@@ -4727,7 +4749,22 @@ static void split_partition_search(
   } else if (cpi->sf.part_sf.less_rectangular_check_level > 0) {
     // Skip rectangular partition test when partition type none gives better
     // rd than partition type split.
-    if (cpi->sf.part_sf.less_rectangular_check_level == 2 || idx <= 2) {
+    bool check_none_better =
+        (cpi->sf.part_sf.less_rectangular_check_level == 2 || idx <= 2);
+    if (!check_none_better &&
+        cpi->sf.part_sf.prune_rect_with_split_depth >= 2 &&
+        !x->must_find_valid_partition && bsize >= BLOCK_16X16 &&
+        blk_params.has_rows && blk_params.has_cols) {
+      check_none_better = true;
+      for (int i = 0; i < idx; ++i) {
+        if (pc_tree->split[i] != NULL &&
+            pc_tree->split[i]->partitioning != PARTITION_NONE) {
+          check_none_better = false;
+          break;
+        }
+      }
+    }
+    if (check_none_better) {
       const int partition_none_valid = part_search_state->none_rd > 0;
       const int partition_none_better =
           part_search_state->none_rd < sum_rdc.rdcost;
@@ -4996,22 +5033,22 @@ static RD_STATS rd_search_for_fixed_partition(
     case PARTITION_HORZ_A:
       ab_partitions_search(cpi, td, tile_data, tp, x, &x_ctx, pc_tree,
                            &part_search_state, &best_rdc, NULL,
-                           pb_source_variance, 1, HORZ_A, HORZ_A);
+                           pb_source_variance, 1, NULL, HORZ_A, HORZ_A);
       break;
     case PARTITION_HORZ_B:
       ab_partitions_search(cpi, td, tile_data, tp, x, &x_ctx, pc_tree,
                            &part_search_state, &best_rdc, NULL,
-                           pb_source_variance, 1, HORZ_B, HORZ_B);
+                           pb_source_variance, 1, NULL, HORZ_B, HORZ_B);
       break;
     case PARTITION_VERT_A:
       ab_partitions_search(cpi, td, tile_data, tp, x, &x_ctx, pc_tree,
                            &part_search_state, &best_rdc, NULL,
-                           pb_source_variance, 1, VERT_A, VERT_A);
+                           pb_source_variance, 1, NULL, VERT_A, VERT_A);
       break;
     case PARTITION_VERT_B:
       ab_partitions_search(cpi, td, tile_data, tp, x, &x_ctx, pc_tree,
                            &part_search_state, &best_rdc, NULL,
-                           pb_source_variance, 1, VERT_B, VERT_B);
+                           pb_source_variance, 1, NULL, VERT_B, VERT_B);
       break;
     case PARTITION_HORZ_4:
       rd_pick_4partition(cpi, td, tile_data, tp, x, &x_ctx, pc_tree,
@@ -5971,6 +6008,44 @@ BEGIN_PARTITION_SEARCH:
   // Prune partitions based on PARTITION_NONE and PARTITION_SPLIT.
   prune_partitions_after_split(cpi, x, sms_tree, &part_search_state, &best_rdc,
                                part_none_rd, part_split_rd);
+
+  // Prune HORZ / VERT, AB, and 4-way partitions using directional half-pair
+  // split depths from completed PARTITION_SPLIT children.
+  int ab_depth_prune[NUM_AB_PARTS] = { 0 };
+  int part4_depth_prune[NUM_PART4_TYPES] = { 0 };
+  if (cpi->sf.part_sf.prune_rect_with_split_depth >= 1 &&
+      !part_search_state.terminate_partition_search &&
+      !x->must_find_valid_partition && bsize >= BLOCK_16X16 &&
+      part_split_rd < INT64_MAX && blk_params.has_rows && blk_params.has_cols &&
+      pc_tree->split[0] && pc_tree->split[1] && pc_tree->split[2] &&
+      pc_tree->split[3]) {
+    const int d0 = get_partition_depth(pc_tree->split[0], 0);
+    const int d1 = get_partition_depth(pc_tree->split[1], 0);
+    const int d2 = get_partition_depth(pc_tree->split[2], 0);
+    const int d3 = get_partition_depth(pc_tree->split[3], 0);
+    const int top_max = AOMMAX(d0, d1);
+    const int bot_max = AOMMAX(d2, d3);
+    const int left_max = AOMMAX(d0, d2);
+    const int right_max = AOMMAX(d1, d3);
+    const int max_depth = AOMMAX(top_max, bot_max);
+    const int sum_depth = d0 + d1 + d2 + d3;
+    if (max_depth >= 1) {
+      if ((top_max >= 1 && bot_max >= 1) ||
+          (max_depth >= 2 && sum_depth >= 3)) {
+        part_search_state.prune_rect_part[HORZ] = 1;
+        part4_depth_prune[HORZ4] = 1;
+      }
+      if ((left_max >= 1 && right_max >= 1) ||
+          (max_depth >= 2 && sum_depth >= 3)) {
+        part_search_state.prune_rect_part[VERT] = 1;
+        part4_depth_prune[VERT4] = 1;
+      }
+      ab_depth_prune[HORZ_A] = (bot_max >= 1);
+      ab_depth_prune[HORZ_B] = (top_max >= 1);
+      ab_depth_prune[VERT_A] = (right_max >= 1);
+      ab_depth_prune[VERT_B] = (left_max >= 1);
+    }
+  }
 #if CONFIG_COLLECT_COMPONENT_TIMING
   start_timing(cpi, rectangular_partition_search_time);
 #endif
@@ -6005,8 +6080,8 @@ BEGIN_PARTITION_SEARCH:
   // AB partitions search stage.
   ab_partitions_search(cpi, td, tile_data, tp, x, &x_ctx, pc_tree,
                        &part_search_state, &best_rdc, rect_part_win_info,
-                       pb_source_variance, ab_partition_allowed, HORZ_A,
-                       VERT_B);
+                       pb_source_variance, ab_partition_allowed, ab_depth_prune,
+                       HORZ_A, VERT_B);
 #if CONFIG_COLLECT_COMPONENT_TIMING
   end_timing(cpi, ab_partitions_search_time);
 #endif
@@ -6018,6 +6093,8 @@ BEGIN_PARTITION_SEARCH:
                                &best_rdc, pb_source_variance,
                                prune_ext_part_state, mi_row, mi_col,
                                part4_search_allowed);
+  if (part4_depth_prune[HORZ4]) part4_search_allowed[HORZ4] = 0;
+  if (part4_depth_prune[VERT4]) part4_search_allowed[VERT4] = 0;
 
 #if CONFIG_COLLECT_COMPONENT_TIMING
   start_timing(cpi, rd_pick_4partition_time);
