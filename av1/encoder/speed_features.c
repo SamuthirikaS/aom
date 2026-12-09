@@ -1392,6 +1392,8 @@ static void set_good_speed_features_framesize_independent(
 
     sf->part_sf.reuse_best_prediction_for_part_ab =
         !frame_is_intra_only(&cpi->common);
+    sf->part_sf.prune_rect_with_split_depth =
+        !frame_is_intra_only(&cpi->common);
 
     sf->mv_sf.simple_motion_subpel_force_stop = QUARTER_PEL;
     sf->mv_sf.subpel_iters_per_step = 1;
@@ -2691,6 +2693,7 @@ static inline void init_part_sf(PARTITION_SPEED_FEATURES *part_sf) {
   part_sf->split_partition_penalty_level = 0;
   part_sf->prune_h_or_v_4part_using_sms_info = false;
   part_sf->reuse_sms_split_features_for_rect = false;
+  part_sf->prune_rect_with_split_depth = false;
 }
 
 static inline void init_mv_sf(MV_SPEED_FEATURES *mv_sf) {
