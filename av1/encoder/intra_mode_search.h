@@ -78,6 +78,75 @@ typedef struct IntraModeSearchState {
 #pragma GCC visibility push(hidden)
 #endif
 
+/*!\brief Screen a luma intra-mode in inter frames via Hadamard model RD.
+ *
+ * \ingroup intra_mode_search
+ * \callgraph
+ * \callergraph
+ * Screens the luma intra mode (and angle delta) currently set in
+ * \c x->e_mbd.mi[0] (which must have \c ref_frame[0] == INTRA_FRAME). Checks
+ * known mode header RD against \c best_rd (setting
+ * \c intra_search_state->skip_intra_modes if exceeded), lazily builds and
+ * stores the HoG directional pruning mask in \c intra_search_state on the
+ * first directional mode when angle delta and HoG pruning are enabled, and
+ * computes the Hadamard model RD score.
+ *
+ * \param[in,out]    intra_search_state Structure to intra search state.
+ * \param[in]        cpi                Top-level encoder structure.
+ * \param[in,out]    x                  Pointer to structure holding all the
+ *                                      data for the current macroblock.
+ * \param[out]       model_rd           Hadamard model RD score for the mode.
+ * \param[in]        best_rd            Best RD seen for this block so far.
+ * \param[in]        ref_frame_cost     The entropy cost for signaling that the
+ *                                      current ref frame is an intra frame.
+ * \param[in]        bsize              Current partition block size.
+ *
+ * \return Returns 1 if the candidate passes screening and writes its model RD
+ * to \c *model_rd; returns 0 if pruned (leaving \c *model_rd unchanged).
+ */
+int av1_screen_intra_y_mode(IntraModeSearchState *const intra_search_state,
+                            const AV1_COMP *const cpi, MACROBLOCK *const x,
+                            int64_t *const model_rd, int64_t best_rd,
+                            unsigned int ref_frame_cost, BLOCK_SIZE bsize);
+
+/*!\brief Evaluate full transform RD for a luma intra-mode in inter frames.
+ *
+ * \ingroup intra_mode_search
+ * \callgraph
+ * \callergraph
+ * Evaluates the luma intra mode (and angle delta) currently set in
+ * \c x->e_mbd.mi[0] (which must have \c ref_frame[0] == INTRA_FRAME); palette
+ * mode is not handled here. Runs uniform transform size/type RD search capped
+ * at \c best_rd, evaluates filter intra modes for DC_PRED, computes the full
+ * luma RD cost \c *rd_y, and sets \c intra_search_state->skip_intra_modes when
+ * \c *rd_y exceeds 1.25 * \c best_rd.
+ *
+ * \param[in,out]    intra_search_state Structure to intra search state.
+ * \param[in]        cpi                Top-level encoder structure.
+ * \param[in,out]    x                  Pointer to structure holding all the
+ *                                      data for the current macroblock.
+ * \param[in]        ctx                Mode context (provides the 4x4 block
+ *                                      count for filter-intra tx_type_map
+ *                                      copies).
+ * \param[out]       rd_stats_y         Struct to keep track of the current
+ *                                      intra-mode's rd_stats (luma only).
+ * \param[out]       rd_y               The rdcost of the chosen mode.
+ * \param[out]       mode_cost_y        The cost needed to signal the current
+ *                                      intra mode.
+ * \param[in]        best_rd            Best RD seen for this block so far.
+ * \param[in]        ref_frame_cost     The entropy cost for signaling that the
+ *                                      current ref frame is an intra frame.
+ * \param[in]        bsize              Current partition block size.
+ *
+ *  \return Returns 1 if a valid luma RD result is produced; 0 otherwise.
+ */
+int av1_eval_intra_y_mode_rd(IntraModeSearchState *const intra_search_state,
+                             const AV1_COMP *const cpi, MACROBLOCK *const x,
+                             const PICK_MODE_CONTEXT *const ctx,
+                             RD_STATS *const rd_stats_y, int64_t *const rd_y,
+                             int *const mode_cost_y, int64_t best_rd,
+                             unsigned int ref_frame_cost, BLOCK_SIZE bsize);
+
 /*!\brief Evaluate a given luma intra-mode for inter frames.
  *
  * \ingroup intra_mode_search
