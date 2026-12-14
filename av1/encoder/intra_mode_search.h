@@ -114,6 +114,42 @@ typedef struct IntraModeSearchState {
  * mode, a prune_mask computed with histogram of gradient is also stored in
  * intra_search_state.
  */
+/*!\brief Screen a luma intra mode in inter frames via Hadamard model RD.
+ *
+ * \ingroup intra_mode_search
+ * \callgraph
+ * \callergraph
+ * Checks known mode header RD against \c best_rd (setting
+ * \c intra_search_state->skip_intra_modes if exceeded), lazily builds and
+ * applies the HoG directional pruning mask, and computes the Hadamard
+ * intra_model_rd() score.
+ *
+ * \return Returns 1 if the candidate passes screening and writes its model RD
+ * to \c *model_rd; returns 0 if pruned.
+ */
+int av1_screen_intra_y_mode(IntraModeSearchState *intra_search_state,
+                            const AV1_COMP *cpi, MACROBLOCK *x,
+                            BLOCK_SIZE bsize, unsigned int ref_frame_cost,
+                            int64_t best_rd, int64_t *model_rd);
+
+/*!\brief Evaluate full transform RD for a luma intra mode in inter frames.
+ *
+ * \ingroup intra_mode_search
+ * \callgraph
+ * \callergraph
+ * Runs uniform transform size/type RD search capped at \c best_rd, evaluates
+ * filter intra modes for DC_PRED, computes the full luma RD cost \c *rd_y,
+ * and sets \c intra_search_state->skip_intra_modes when \c *rd_y exceeds
+ * 1.25 * \c best_rd.
+ *
+ * \return Returns 1 if a valid luma RD result is produced; 0 otherwise.
+ */
+int av1_eval_intra_y_mode_rd(IntraModeSearchState *intra_search_state,
+                             const AV1_COMP *cpi, MACROBLOCK *x,
+                             BLOCK_SIZE bsize, unsigned int ref_frame_cost,
+                             const PICK_MODE_CONTEXT *ctx, RD_STATS *rd_stats_y,
+                             int64_t best_rd, int *mode_cost_y, int64_t *rd_y);
+
 int av1_handle_intra_y_mode(IntraModeSearchState *intra_search_state,
                             const AV1_COMP *cpi, MACROBLOCK *x,
                             BLOCK_SIZE bsize, unsigned int ref_frame_cost,

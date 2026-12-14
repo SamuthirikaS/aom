@@ -1507,14 +1507,12 @@ static inline void handle_filter_intra_mode(const AV1_COMP *cpi, MACROBLOCK *x,
   }
 }
 
-// Evaluate a given luma intra-mode in inter frames.
-int av1_handle_intra_y_mode(IntraModeSearchState *intra_search_state,
+// Screen a luma intra-mode candidate in inter frames using known header cost,
+// HoG directional pruning, and Hadamard model RD.
+int av1_screen_intra_y_mode(IntraModeSearchState *intra_search_state,
                             const AV1_COMP *cpi, MACROBLOCK *x,
                             BLOCK_SIZE bsize, unsigned int ref_frame_cost,
-                            const PICK_MODE_CONTEXT *ctx, RD_STATS *rd_stats_y,
-                            int64_t best_rd, int *mode_cost_y, int64_t *rd_y,
-                            int64_t *best_model_rd,
-                            int64_t top_intra_model_rd[]) {
+                            int64_t best_rd, int64_t *model_rd) {
   const AV1_COMMON *cm = &cpi->common;
   const INTRA_MODE_SPEED_FEATURES *const intra_sf = &cpi->sf.intra_sf;
   MACROBLOCKD *const xd = &x->e_mbd;
@@ -1525,7 +1523,7 @@ int av1_handle_intra_y_mode(IntraModeSearchState *intra_search_state,
   const int mode_cost =
       mode_costs->mbmode_cost[size_group_lookup[bsize]][mode] + ref_frame_cost;
   const int skip_ctx = av1_get_skip_txfm_context(xd);
-  int known_rate = mode_cost + mode_costs->skip_txfm_cost[skip_ctx][0];
+  const int known_rate = mode_cost + mode_costs->skip_txfm_cost[skip_ctx][0];
   const int64_t known_rd = RDCOST(x->rdmult, known_rate, 0);
   if (known_rd > best_rd) {
     intra_search_state->skip_intra_modes = 1;
@@ -1547,18 +1545,31 @@ int av1_handle_intra_y_mode(IntraModeSearchState *intra_search_state,
     }
     if (intra_search_state->directional_mode_skip_mask[mode]) return 0;
   }
+
   const TX_SIZE tx_size = AOMMIN(TX_32X32, max_txsize_lookup[bsize]);
-  const int64_t this_model_rd =
-      intra_model_rd(&cpi->common, x, 0, bsize, tx_size, /*use_hadamard=*/1,
-                     cpi->do_border_pad);
+  *model_rd = intra_model_rd(&cpi->common, x, 0, bsize, tx_size,
+                             /*use_hadamard=*/1, cpi->do_border_pad);
+  return 1;
+}
 
-  const int model_rd_index_for_pruning =
-      get_model_rd_index_for_pruning(x, intra_sf);
+// Perform full transform RD evaluation (and filter intra if DC_PRED) for a
+// luma intra-mode candidate in inter frames.
+int av1_eval_intra_y_mode_rd(IntraModeSearchState *intra_search_state,
+                             const AV1_COMP *cpi, MACROBLOCK *x,
+                             BLOCK_SIZE bsize, unsigned int ref_frame_cost,
+                             const PICK_MODE_CONTEXT *ctx, RD_STATS *rd_stats_y,
+                             int64_t best_rd, int *mode_cost_y, int64_t *rd_y) {
+  const AV1_COMMON *cm = &cpi->common;
+  const INTRA_MODE_SPEED_FEATURES *const intra_sf = &cpi->sf.intra_sf;
+  MACROBLOCKD *const xd = &x->e_mbd;
+  MB_MODE_INFO *const mbmi = xd->mi[0];
+  assert(mbmi->ref_frame[0] == INTRA_FRAME);
+  const PREDICTION_MODE mode = mbmi->mode;
+  const ModeCosts *mode_costs = &x->mode_costs;
+  const int mode_cost =
+      mode_costs->mbmode_cost[size_group_lookup[bsize]][mode] + ref_frame_cost;
+  const int skip_ctx = av1_get_skip_txfm_context(xd);
 
-  if (prune_intra_y_mode(this_model_rd, best_model_rd, top_intra_model_rd,
-                         intra_sf->top_intra_model_count_allowed,
-                         model_rd_index_for_pruning))
-    return 0;
   av1_init_rd_stats(rd_stats_y);
   av1_pick_uniform_tx_size_type_yrd(cpi, x, rd_stats_y, bsize, best_rd);
 
@@ -1600,6 +1611,33 @@ int av1_handle_intra_y_mode(IntraModeSearchState *intra_search_state,
   }
 
   return 1;
+}
+
+// Evaluate a given luma intra-mode in inter frames.
+int av1_handle_intra_y_mode(IntraModeSearchState *intra_search_state,
+                            const AV1_COMP *cpi, MACROBLOCK *x,
+                            BLOCK_SIZE bsize, unsigned int ref_frame_cost,
+                            const PICK_MODE_CONTEXT *ctx, RD_STATS *rd_stats_y,
+                            int64_t best_rd, int *mode_cost_y, int64_t *rd_y,
+                            int64_t *best_model_rd,
+                            int64_t top_intra_model_rd[]) {
+  const INTRA_MODE_SPEED_FEATURES *const intra_sf = &cpi->sf.intra_sf;
+  int64_t this_model_rd = INT64_MAX;
+  if (!av1_screen_intra_y_mode(intra_search_state, cpi, x, bsize,
+                               ref_frame_cost, best_rd, &this_model_rd))
+    return 0;
+
+  const int model_rd_index_for_pruning =
+      get_model_rd_index_for_pruning(x, intra_sf);
+
+  if (prune_intra_y_mode(this_model_rd, best_model_rd, top_intra_model_rd,
+                         intra_sf->top_intra_model_count_allowed,
+                         model_rd_index_for_pruning))
+    return 0;
+
+  return av1_eval_intra_y_mode_rd(intra_search_state, cpi, x, bsize,
+                                  ref_frame_cost, ctx, rd_stats_y, best_rd,
+                                  mode_cost_y, rd_y);
 }
 
 int av1_search_intra_uv_modes_in_interframe(
