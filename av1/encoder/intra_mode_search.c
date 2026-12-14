@@ -1558,7 +1558,8 @@ int av1_eval_intra_y_mode_rd(IntraModeSearchState *intra_search_state,
                              const AV1_COMP *cpi, MACROBLOCK *x,
                              BLOCK_SIZE bsize, unsigned int ref_frame_cost,
                              const PICK_MODE_CONTEXT *ctx, RD_STATS *rd_stats_y,
-                             int64_t best_rd, int *mode_cost_y, int64_t *rd_y) {
+                             int64_t best_rd, int64_t txfm_best_rd,
+                             int *mode_cost_y, int64_t *rd_y) {
   const AV1_COMMON *cm = &cpi->common;
   const INTRA_MODE_SPEED_FEATURES *const intra_sf = &cpi->sf.intra_sf;
   MACROBLOCKD *const xd = &x->e_mbd;
@@ -1571,7 +1572,7 @@ int av1_eval_intra_y_mode_rd(IntraModeSearchState *intra_search_state,
   const int skip_ctx = av1_get_skip_txfm_context(xd);
 
   av1_init_rd_stats(rd_stats_y);
-  av1_pick_uniform_tx_size_type_yrd(cpi, x, rd_stats_y, bsize, best_rd);
+  av1_pick_uniform_tx_size_type_yrd(cpi, x, rd_stats_y, bsize, txfm_best_rd);
 
   // Pick filter intra modes.
   if (mode == DC_PRED && av1_filter_intra_allowed_bsize(cm, bsize)) {
@@ -1587,7 +1588,7 @@ int av1_eval_intra_y_mode_rd(IntraModeSearchState *intra_search_state,
       best_rd_so_far = RDCOST(x->rdmult, tmp_rate, rd_stats_y->dist);
       try_filter_intra = (best_rd_so_far / 2) <= best_rd;
     } else if (intra_sf->skip_filter_intra_in_inter_frames >= 1) {
-      // As rd cost of luma intra dc mode is more than best_rd (i.e.,
+      // As rd cost of luma intra dc mode is more than txfm_best_rd (i.e.,
       // rd_stats_y->rate = INT_MAX), skip the evaluation of filter intra modes.
       try_filter_intra = 0;
     }
@@ -1637,7 +1638,7 @@ int av1_handle_intra_y_mode(IntraModeSearchState *intra_search_state,
 
   return av1_eval_intra_y_mode_rd(intra_search_state, cpi, x, bsize,
                                   ref_frame_cost, ctx, rd_stats_y, best_rd,
-                                  mode_cost_y, rd_y);
+                                  best_rd, mode_cost_y, rd_y);
 }
 
 int av1_search_intra_uv_modes_in_interframe(

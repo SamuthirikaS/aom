@@ -137,9 +137,10 @@ int av1_screen_intra_y_mode(IntraModeSearchState *intra_search_state,
  * \ingroup intra_mode_search
  * \callgraph
  * \callergraph
- * Runs uniform transform size/type RD search capped at \c best_rd, evaluates
- * filter intra modes for DC_PRED, computes the full luma RD cost \c *rd_y,
- * and sets \c intra_search_state->skip_intra_modes when \c *rd_y exceeds
+ * Runs uniform transform size/type RD search capped at \c txfm_best_rd,
+ * evaluates filter intra modes for DC_PRED (anchored to \c best_rd), computes
+ * the full luma RD cost \c *rd_y, and sets
+ * \c intra_search_state->skip_intra_modes when \c *rd_y exceeds
  * 1.25 * \c best_rd.
  *
  * \return Returns 1 if a valid luma RD result is produced; 0 otherwise.
@@ -148,7 +149,8 @@ int av1_eval_intra_y_mode_rd(IntraModeSearchState *intra_search_state,
                              const AV1_COMP *cpi, MACROBLOCK *x,
                              BLOCK_SIZE bsize, unsigned int ref_frame_cost,
                              const PICK_MODE_CONTEXT *ctx, RD_STATS *rd_stats_y,
-                             int64_t best_rd, int *mode_cost_y, int64_t *rd_y);
+                             int64_t best_rd, int64_t txfm_best_rd,
+                             int *mode_cost_y, int64_t *rd_y);
 
 int av1_handle_intra_y_mode(IntraModeSearchState *intra_search_state,
                             const AV1_COMP *cpi, MACROBLOCK *x,

@@ -1423,7 +1423,10 @@ static void set_good_speed_features_framesize_independent(
 
     sf->intra_sf.intra_pruning_with_hog = 2;
     sf->intra_sf.skip_filter_intra_in_inter_frames = 1;
-    sf->intra_sf.two_pass_intra_y_search_in_inter = !boosted;
+    const int is_lf_frame =
+        gf_group->update_type[cpi->gf_frame_index] == LF_UPDATE;
+    sf->intra_sf.two_pass_intra_y_search_in_inter =
+        boosted ? 0 : (is_lf_frame ? 2 : 1);
 
     sf->tpl_sf.prune_starting_mv = 1;
     sf->tpl_sf.search_method = DIAMOND;
