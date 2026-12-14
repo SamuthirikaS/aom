@@ -1551,6 +1551,10 @@ typedef struct INTRA_MODE_SPEED_FEATURES {
   // Skips the evaluation of filter intra modes in inter frames if rd evaluation
   // of luma intra dc mode results in invalid rd stats.
   int skip_filter_intra_in_inter_frames;
+
+  // Mode-diverse two-pass Hadamard screening for luma intra modes in inter
+  // frames with full winner refinement (0: off, 1: on).
+  int two_pass_intra_y_search_in_inter;
 } INTRA_MODE_SPEED_FEATURES;
 
 typedef struct TX_SPEED_FEATURES {
