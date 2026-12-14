@@ -939,6 +939,12 @@ static void set_good_speed_feature_framesize_dependent(
           is_boosted_arf2_bwd_type ? 0 : 1;
       sf->inter_sf.enable_fast_wedge_mask_search = 1;
     }
+    if (!is_1080p_or_larger) {
+      sf->intra_sf.two_pass_intra_y_search_in_inter = boosted ? 0 : 2;
+    } else {
+      sf->intra_sf.two_pass_intra_y_search_in_inter =
+          boosted ? 0 : (is_lf_frame ? 2 : 1);
+    }
   }
 
   if (speed == 2) {
@@ -1423,7 +1429,6 @@ static void set_good_speed_features_framesize_independent(
 
     sf->intra_sf.intra_pruning_with_hog = 2;
     sf->intra_sf.skip_filter_intra_in_inter_frames = 1;
-    sf->intra_sf.two_pass_intra_y_search_in_inter = !boosted;
 
     sf->tpl_sf.prune_starting_mv = 1;
     sf->tpl_sf.search_method = DIAMOND;

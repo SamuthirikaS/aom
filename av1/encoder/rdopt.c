@@ -6214,7 +6214,8 @@ static void screen_intra_y_modes_pass1(InterModeSearchState *const search_state,
 static bool eval_intra_y_cand(const AV1_COMP *const cpi, MACROBLOCK *const x,
                               const IntraYTwoPassEvalCtx *const eval_ctx,
                               BestIntraModeCand *const best_intra_cand,
-                              PREDICTION_MODE mode, int8_t angle_delta) {
+                              bool use_rank0_abort, PREDICTION_MODE mode,
+                              int8_t angle_delta) {
   const MACROBLOCKD *const xd = &x->e_mbd;
   MB_MODE_INFO *const mbmi = xd->mi[0];
   IntraModeSearchState *const intra_search_state = eval_ctx->intra_search_state;
@@ -6228,18 +6229,29 @@ static bool eval_intra_y_cand(const AV1_COMP *const cpi, MACROBLOCK *const x,
   RD_STATS intra_rd_stats_y;
   int mode_cost_y = 0;
   int64_t intra_rd_y = INT64_MAX;
+  const int64_t best_rd_thresh = eval_ctx->best_rd_thresh;
+  const int64_t eval_txfm_rd =
+      use_rank0_abort ? scale_rd_q2(best_rd_thresh, RD_SCALE_Q2_125)
+                      : best_rd_thresh;
   const int is_valid = av1_eval_intra_y_mode_rd(
       intra_search_state, cpi, x, eval_ctx->ctx, &intra_rd_stats_y, &intra_rd_y,
-      &mode_cost_y, eval_ctx->best_rd_thresh, eval_ctx->intra_ref_frame_cost,
-      eval_ctx->bsize);
+      &mode_cost_y, best_rd_thresh, eval_txfm_rd,
+      eval_ctx->intra_ref_frame_cost, eval_ctx->bsize);
 
-  if (!is_valid)
+  if (!is_valid) {
+    if (use_rank0_abort && eval_txfm_rd < INT64_MAX) {
+      intra_search_state->skip_intra_modes = 1;
+      return false;
+    }
     return !(can_skip_intra_y_in_inter(&cpi->sf.intra_sf) &&
              intra_search_state->skip_intra_modes);
+  }
 
   if (intra_rd_y < INT64_MAX)
     adjust_cost(cpi, x, &intra_rd_y, /*is_inter_pred=*/false);
-  if (intra_rd_y < eval_ctx->yrd_threshold)
+  const bool accept_cand = !use_rank0_abort || best_rd_thresh == INT64_MAX ||
+                           intra_rd_y <= best_rd_thresh;
+  if (intra_rd_y < eval_ctx->yrd_threshold && accept_cand)
     update_best_intra_y_mode(best_intra_cand, xd, &intra_rd_stats_y, intra_rd_y,
                              mode_enum, mode_cost_y, eval_ctx->num_4x4);
   return true;
@@ -6249,6 +6261,7 @@ static bool eval_intra_y_cand(const AV1_COMP *const cpi, MACROBLOCK *const x,
 // Pass 1 screens surviving modes with Hadamard SATD and ranks distinct base
 // modes. Pass 2 evaluates full transform RD in three stages:
 // - Stage 1: Top-K distinct base modes within 1.50x of lowest Pass-1 SATD.
+// (level 2 aborts after i == 0 if RD > 1.25x best_rd).
 // - Stage 2: If intra beats inter, evaluate remaining base modes within 1.75x
 // of lowest Pass-1 SATD.
 // - Stage 3: If intra won with a directional mode, evaluate surviving sibling
@@ -6262,9 +6275,8 @@ static void search_intra_y_modes_two_pass(
   const SPEED_FEATURES *const sf = &cpi->sf;
   IntraModeSearchState *const intra_search_state =
       &search_state->intra_search_state;
-  if (can_skip_intra_y_in_inter(&sf->intra_sf) &&
-      intra_search_state->skip_intra_modes)
-    return;
+  const bool allow_skip_intra = can_skip_intra_y_in_inter(&sf->intra_sf);
+  if (allow_skip_intra && intra_search_state->skip_intra_modes) return;
 
   // Pass 1: Screens luma intra mode candidates based on Hadamard model rd.
   IntraYTwoPassScreened screened;
@@ -6273,6 +6285,8 @@ static void search_intra_y_modes_two_pass(
                              use_angle_delta, bsize);
   if (screened.num_cands == 0) return;
 
+  const bool use_rank0_abort =
+      (sf->intra_sf.two_pass_intra_y_search_in_inter >= 2) && allow_skip_intra;
   // Save and clear pass 1 intra skip flag to allow pass 2 to evaluate all
   // surviving candidates.
   const int pass1_skip_intra_modes = intra_search_state->skip_intra_modes;
@@ -6300,7 +6314,8 @@ static void search_intra_y_modes_two_pass(
     const IntraYModeCand *const cand = &screened.top_cands[i];
     if (i > 0 && cand->raw_model_rd > satd_thresh_150) continue;
     mode_evaluated_mask |= (uint16_t)(1u << cand->mode);
-    if (!eval_intra_y_cand(cpi, x, &eval_ctx, best_intra_cand, cand->mode,
+    if (!eval_intra_y_cand(cpi, x, &eval_ctx, best_intra_cand,
+                           use_rank0_abort && (i == 0), cand->mode,
                            cand->angle_delta)) {
       keep_searching = false;
       break;
@@ -6316,7 +6331,8 @@ static void search_intra_y_modes_two_pass(
       if ((mode_evaluated_mask & (1u << cand->mode)) ||
           cand->raw_model_rd > satd_thresh_175)
         continue;
-      if (!eval_intra_y_cand(cpi, x, &eval_ctx, best_intra_cand, cand->mode,
+      if (!eval_intra_y_cand(cpi, x, &eval_ctx, best_intra_cand,
+                             /*use_rank0_abort=*/false, cand->mode,
                              cand->angle_delta)) {
         keep_searching = false;
         break;
@@ -6343,8 +6359,8 @@ static void search_intra_y_modes_two_pass(
       if (delta == evaluated_delta || raw_rd == INT64_MAX ||
           raw_rd > delta_thresh_125)
         continue;
-      if (!eval_intra_y_cand(cpi, x, &eval_ctx, best_intra_cand, best_mode,
-                             delta))
+      if (!eval_intra_y_cand(cpi, x, &eval_ctx, best_intra_cand,
+                             /*use_rank0_abort=*/false, best_mode, delta))
         break;
     }
   }

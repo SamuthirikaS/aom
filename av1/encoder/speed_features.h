@@ -1553,6 +1553,9 @@ typedef struct INTRA_MODE_SPEED_FEATURES {
   int skip_filter_intra_in_inter_frames;
 
   // Enable two-pass Hadamard modelRd based intra mode search in inter frames.
+  // 0: off
+  // 1: two-pass screening with full winner refinement
+  // 2: level 1 + early abort after rank-0 candidate if RD > 1.25 * best_rd
   int two_pass_intra_y_search_in_inter;
 } INTRA_MODE_SPEED_FEATURES;
 

@@ -117,9 +117,10 @@ int av1_screen_intra_y_mode(IntraModeSearchState *const intra_search_state,
  * Evaluates the luma intra mode (and angle delta) currently set in
  * \c x->e_mbd.mi[0] (which must have \c ref_frame[0] == INTRA_FRAME); palette
  * mode is not handled here. Runs uniform transform size/type RD search capped
- * at \c best_rd, evaluates filter intra modes for DC_PRED, computes the full
- * luma RD cost \c *rd_y, and sets \c intra_search_state->skip_intra_modes when
- * \c *rd_y exceeds 1.25 * \c best_rd.
+ * at \c txfm_best_rd, evaluates filter intra modes for DC_PRED (anchored to
+ * \c best_rd), computes the full luma RD cost \c *rd_y, and sets
+ * \c intra_search_state->skip_intra_modes when \c *rd_y exceeds
+ * 1.25 * \c best_rd.
  *
  * \param[in,out]    intra_search_state Structure to intra search state.
  * \param[in]        cpi                Top-level encoder structure.
@@ -134,6 +135,7 @@ int av1_screen_intra_y_mode(IntraModeSearchState *const intra_search_state,
  * \param[out]       mode_cost_y        The cost needed to signal the current
  *                                      intra mode.
  * \param[in]        best_rd            Best RD seen for this block so far.
+ * \param[in]        txfm_best_rd       Transform RD search cap for this mode.
  * \param[in]        ref_frame_cost     The entropy cost for signaling that the
  *                                      current ref frame is an intra frame.
  * \param[in]        bsize              Current partition block size.
@@ -145,7 +147,8 @@ int av1_eval_intra_y_mode_rd(IntraModeSearchState *const intra_search_state,
                              const PICK_MODE_CONTEXT *const ctx,
                              RD_STATS *const rd_stats_y, int64_t *const rd_y,
                              int *const mode_cost_y, int64_t best_rd,
-                             unsigned int ref_frame_cost, BLOCK_SIZE bsize);
+                             int64_t txfm_best_rd, unsigned int ref_frame_cost,
+                             BLOCK_SIZE bsize);
 
 /*!\brief Evaluate a given luma intra-mode for inter frames.
  *
