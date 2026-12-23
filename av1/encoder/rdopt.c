@@ -5866,6 +5866,492 @@ static void handle_winner_cand(
   }
 }
 
+// Stores the best luma intra-mode candidate found during inter-frame search.
+typedef struct {
+  // Mode info of the best luma intra-mode candidate.
+  MB_MODE_INFO mbmi;
+  // Luma transform RD stats of the best candidate.
+  RD_STATS rd_stats_y;
+  // Best luma RD cost found so far.
+  int64_t best_rd_y;
+  // Mode index in av1_mode_defs[] for the best candidate.
+  THR_MODES mode_enum;
+  // Signaling cost for the best luma intra mode.
+  int mode_cost_y;
+  // Flag indicating whether a valid luma intra mode beat the threshold.
+  bool is_best_y_mode;
+  // Transform type map for each 4x4 sub-block of the best candidate
+  // (indexed by 4x4 block position within the coding block).
+  uint8_t tx_type_map[MAX_MIB_SIZE * MAX_MIB_SIZE];
+} BestIntraModeCand;
+
+// Returns true if the candidate luma intra mode in `mbmi` is disallowed or
+// pruned by mode masks or RT skip flags in inter frames.
+static bool should_skip_intra_y_mode_in_inter(
+    const InterModeSearchState *const search_state,
+    const SPEED_FEATURES *const sf, const IntraModeCfg *const intra_mode_cfg,
+    const MB_MODE_INFO *const mbmi, uint32_t intra_mode_skip_mask,
+    bool use_angle_delta) {
+  const PREDICTION_MODE this_mode = mbmi->mode;
+
+  // Use intra_y_mode_mask speed feature to skip intra mode evaluation.
+  if (intra_mode_skip_mask & (1u << this_mode)) return true;
+
+  if ((!intra_mode_cfg->enable_smooth_intra ||
+       sf->intra_sf.disable_smooth_intra) &&
+      (this_mode == SMOOTH_PRED || this_mode == SMOOTH_H_PRED ||
+       this_mode == SMOOTH_V_PRED))
+    return true;
+  if (!intra_mode_cfg->enable_paeth_intra && this_mode == PAETH_PRED)
+    return true;
+  if (av1_is_directional_mode(this_mode) && !use_angle_delta &&
+      mbmi->angle_delta[PLANE_TYPE_Y] != 0)
+    return true;
+
+  if (this_mode == DC_PRED) return false;
+
+  // Only search the oblique modes if the best so far is one of the neighboring
+  // directional modes.
+  const unsigned int rt_skip_flags = sf->rt_sf.mode_search_skip_flags;
+  if ((rt_skip_flags & FLAG_SKIP_INTRA_BESTINTER) && this_mode >= D45_PRED &&
+      this_mode <= PAETH_PRED && search_state->best_mode_index != THR_INVALID &&
+      search_state->best_mbmode.ref_frame[0] > INTRA_FRAME)
+    return true;
+  if ((rt_skip_flags & FLAG_SKIP_INTRA_DIRMISMATCH) &&
+      conditional_skipintra(this_mode,
+                            search_state->intra_search_state.best_intra_mode))
+    return true;
+
+  return false;
+}
+
+static inline void update_best_intra_y_mode(
+    BestIntraModeCand *const best_intra_cand, const MACROBLOCKD *const xd,
+    const RD_STATS *const intra_rd_stats_y, int64_t intra_rd_y,
+    THR_MODES mode_enum, int mode_cost_y, int num_4x4) {
+  best_intra_cand->is_best_y_mode = true;
+  if (intra_rd_y >= best_intra_cand->best_rd_y) return;
+
+  best_intra_cand->rd_stats_y = *intra_rd_stats_y;
+  best_intra_cand->mode_cost_y = mode_cost_y;
+  best_intra_cand->best_rd_y = intra_rd_y;
+  best_intra_cand->mbmi = *xd->mi[0];
+  best_intra_cand->mode_enum = mode_enum;
+  av1_copy_array(best_intra_cand->tx_type_map, xd->tx_type_map, num_4x4);
+}
+
+// Configures `mbmi` for candidate `mode_idx`, applies skip masks and RT flags,
+// and initializes `mbmi` and `skip_txfm`. Returns the candidate's THR_MODES
+// index if it should be evaluated, or THR_INVALID if skipped.
+static THR_MODES prepare_intra_y_mode_in_inter(
+    const InterModeSearchState *const search_state, const AV1_COMMON *const cm,
+    const SPEED_FEATURES *const sf, const IntraModeCfg *const intra_mode_cfg,
+    MACROBLOCK *const x, uint32_t intra_mode_skip_mask, int mode_idx,
+    bool use_angle_delta) {
+  MB_MODE_INFO *const mbmi = x->e_mbd.mi[0];
+  set_y_mode_and_delta_angle(mode_idx, mbmi,
+                             sf->intra_sf.prune_luma_odd_delta_angles_in_intra);
+  assert(mbmi->mode < INTRA_MODE_END);
+
+  if (should_skip_intra_y_mode_in_inter(search_state, sf, intra_mode_cfg, mbmi,
+                                        intra_mode_skip_mask, use_angle_delta))
+    return THR_INVALID;
+
+  const PREDICTION_MODE this_mode = mbmi->mode;
+  const THR_MODES mode_enum =
+      get_prediction_mode_idx(this_mode, INTRA_FRAME, NONE_FRAME);
+  assert(av1_mode_defs[mode_enum].ref_frame[0] == INTRA_FRAME);
+  assert(av1_mode_defs[mode_enum].ref_frame[1] == NONE_FRAME);
+  init_mbmi(mbmi, this_mode, av1_mode_defs[mode_enum].ref_frame, cm);
+  x->txfm_search_info.skip_txfm = 0;
+  return mode_enum;
+}
+
+// Returns true if early termination of luma intra mode search in inter frames
+// is enabled by speed features, false otherwise.
+static inline bool can_skip_intra_y_in_inter(
+    const INTRA_MODE_SPEED_FEATURES *const intra_sf) {
+  return intra_sf->skip_intra_in_interframe || intra_sf->ml_skip_intra_in_inter;
+}
+
+// Evaluates surviving luma intra modes in inter frames in a single pass with
+// online Hadamard model-RD pruning, updating `best_intra_cand` if a mode beats
+// `yrd_threshold`.
+static void search_intra_y_modes_single_pass(
+    InterModeSearchState *const search_state, const AV1_COMP *const cpi,
+    MACROBLOCK *const x, const PICK_MODE_CONTEXT *const ctx,
+    BestIntraModeCand *const best_intra_cand, int64_t yrd_threshold,
+    uint32_t intra_mode_skip_mask, unsigned int intra_ref_frame_cost,
+    bool use_angle_delta, int num_4x4, BLOCK_SIZE bsize) {
+  const AV1_COMMON *const cm = &cpi->common;
+  const SPEED_FEATURES *const sf = &cpi->sf;
+  const IntraModeCfg *const intra_mode_cfg = &cpi->oxcf.intra_mode_cfg;
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  IntraModeSearchState *const intra_search_state =
+      &search_state->intra_search_state;
+
+  int64_t best_model_rd = INT64_MAX;
+  int64_t top_intra_model_rd[TOP_INTRA_MODEL_COUNT];
+  for (int i = 0; i < TOP_INTRA_MODEL_COUNT; ++i)
+    top_intra_model_rd[i] = INT64_MAX;
+
+  for (int mode_idx = 0; mode_idx < LUMA_MODE_COUNT; ++mode_idx) {
+    if (can_skip_intra_y_in_inter(&sf->intra_sf) &&
+        intra_search_state->skip_intra_modes)
+      break;
+    const THR_MODES mode_enum = prepare_intra_y_mode_in_inter(
+        search_state, cm, sf, intra_mode_cfg, x, intra_mode_skip_mask, mode_idx,
+        use_angle_delta);
+    if (mode_enum == THR_INVALID) continue;
+
+    RD_STATS intra_rd_stats_y;
+    int mode_cost_y;
+    int64_t intra_rd_y = INT64_MAX;
+    const int is_luma_result_valid = av1_handle_intra_y_mode(
+        intra_search_state, cpi, x, bsize, intra_ref_frame_cost, ctx,
+        &intra_rd_stats_y, search_state->best_rd, &mode_cost_y, &intra_rd_y,
+        &best_model_rd, top_intra_model_rd);
+
+    if (intra_rd_y < INT64_MAX)
+      adjust_cost(cpi, x, &intra_rd_y, /*is_inter_pred=*/false);
+
+    if (is_luma_result_valid && intra_rd_y < yrd_threshold)
+      update_best_intra_y_mode(best_intra_cand, xd, &intra_rd_stats_y,
+                               intra_rd_y, mode_enum, mode_cost_y, num_4x4);
+  }
+}
+
+#define TWO_PASS_NUM_ANGLE_DELTAS (2 * MAX_ANGLE_DELTA + 1)
+
+enum {
+  // Q2 multipliers (scale = mult_q2 / 4) used by scale_rd_q2().
+  RD_SCALE_Q2_100 = 4,
+  RD_SCALE_Q2_125 = 5,
+  RD_SCALE_Q2_150 = 6,
+  RD_SCALE_Q2_175 = 7,
+};
+
+// Pass-1 Hadamard screening result for one luma intra-mode candidate.
+typedef struct {
+  // Raw Hadamard model RD (SATD) without header cost.
+  int64_t raw_model_rd;
+  // Ranking score combining raw_model_rd and mode/angle_delta header bias.
+  int64_t rank_rd;
+  // Base luma intra prediction mode.
+  PREDICTION_MODE mode;
+  // Directional angle delta offset in [-MAX_ANGLE_DELTA, MAX_ANGLE_DELTA].
+  int8_t angle_delta;
+} IntraYModeCand;
+
+// Aggregated Pass-1 screening results for two-pass luma intra search.
+typedef struct {
+  // Surviving base-mode candidates sorted in ascending rank_rd order
+  // (valid entries in [0, num_cands - 1]).
+  IntraYModeCand top_cands[INTRA_MODES];
+  // Cached raw Hadamard model RD for directional modes:
+  // dim 0: directional mode index (mode - V_PRED, in [0, DIRECTIONAL_MODES-1]);
+  // dim 1: angle delta index (angle_delta + MAX_ANGLE_DELTA,
+  //        in [0, TWO_PASS_NUM_ANGLE_DELTAS - 1]).
+  int64_t dir_delta_raw_rd[DIRECTIONAL_MODES][TWO_PASS_NUM_ANGLE_DELTAS];
+  // Minimum Hadamard SATD (excluding mode/angle header cost) across all
+  // surviving Pass-1 candidates; baseline for Pass-2 pruning ratio cutoffs.
+  int64_t best_raw_model_rd;
+  // Number of valid entries populated in top_cands[].
+  int num_cands;
+} IntraYTwoPassScreened;
+
+// Immutable per-block context shared across Pass-2 luma intra evaluations.
+typedef struct {
+  // Intra search state tracking skip flags and HoG pruning mask.
+  IntraModeSearchState *intra_search_state;
+  // Mode context used for transform and filter-intra RD evaluation.
+  const PICK_MODE_CONTEXT *ctx;
+  // Best block RD threshold (search_state->best_rd) capping transform search.
+  int64_t best_rd_thresh;
+  // Best inter luma RD threshold that intra candidates must beat.
+  int64_t yrd_threshold;
+  // Entropy cost for signaling INTRA_FRAME reference.
+  unsigned int intra_ref_frame_cost;
+  // Number of 4x4 sub-blocks in the current coding block.
+  int num_4x4;
+  // Current partition block size.
+  BLOCK_SIZE bsize;
+} IntraYTwoPassEvalCtx;
+
+// Scales `val` by `mult_q2 / 4` for `mult_q2` in
+// [RD_SCALE_Q2_100, RD_SCALE_Q2_175], saturating safely to INT64_MAX.
+static inline int64_t scale_rd_q2(int64_t val, int mult_q2) {
+  assert(mult_q2 >= RD_SCALE_Q2_100 && mult_q2 <= RD_SCALE_Q2_175);
+  if (val >= (INT64_MAX >> 1)) return INT64_MAX;
+  return val + ((mult_q2 & 2) ? (val >> 1) : 0) +
+         ((mult_q2 & 1) ? (val >> 2) : 0);
+}
+
+// Ranks a Pass-1 Hadamard candidate by adding mode and angle_delta signaling
+// bit cost (scaled to Hadamard SATD units via sadperbit) while keeping all
+// multiplicative pruning ratios strictly on raw_model_rd.
+static int64_t compute_intra_y_rank_rd(const ModeCosts *const mode_costs,
+                                       int64_t raw_model_rd, int sadperbit,
+                                       bool use_angle_delta,
+                                       PREDICTION_MODE mode, BLOCK_SIZE bsize,
+                                       int8_t angle_delta) {
+  if (raw_model_rd >= (INT64_MAX >> 1)) return raw_model_rd;
+  static const uint8_t wht_satd_shift[TX_32X32 + 1] = { 0, 3, 3, 2 };
+  const int satd_shift =
+      wht_satd_shift[AOMMIN(TX_32X32, max_txsize_lookup[bsize])];
+  int hdr_rate = mode_costs->mbmode_cost[size_group_lookup[bsize]][mode];
+  if (av1_is_directional_mode(mode) && use_angle_delta) {
+    const int dir_idx = mode - V_PRED;
+    const int delta_idx = MAX_ANGLE_DELTA + angle_delta;
+    assert(dir_idx >= 0 && dir_idx < DIRECTIONAL_MODES);
+    assert(delta_idx >= 0 && delta_idx < TWO_PASS_NUM_ANGLE_DELTAS);
+    hdr_rate += mode_costs->angle_delta_cost[dir_idx][delta_idx];
+  }
+  const int64_t hdr_bias =
+      ROUND_POWER_OF_TWO((int64_t)hdr_rate * sadperbit, AV1_PROB_COST_SHIFT)
+      << satd_shift;
+  return raw_model_rd + hdr_bias;
+}
+
+// Copies valid entries from `best_by_mode` into `sorted` in ascending rank_rd
+// order (stable insertion sort) and returns the number of entries written.
+static int sort_intra_y_cands(const IntraYModeCand *const best_by_mode,
+                              IntraYModeCand *const sorted) {
+  int num_cands = 0;
+  for (int m = 0; m < INTRA_MODES; ++m) {
+    if (best_by_mode[m].raw_model_rd == INT64_MAX) continue;
+    int idx = num_cands;
+    while (idx > 0 && best_by_mode[m].rank_rd < sorted[idx - 1].rank_rd) {
+      sorted[idx] = sorted[idx - 1];
+      --idx;
+    }
+    sorted[idx] = best_by_mode[m];
+    ++num_cands;
+  }
+  return num_cands;
+}
+
+// Pass 1: Screen surviving luma intra modes with Hadamard model RD (SATD),
+// retain one best angle_delta per base PREDICTION_MODE  so multiple deltas of
+// one direction do not take up Stage-1 top-K slots. Cache per-delta Hadamard
+// SATD (excluding header cost) for Stage-3 angle refinement, and sort surviving
+// base modes by ascending rank_rd.
+static void screen_intra_y_modes_pass1(InterModeSearchState *const search_state,
+                                       const AV1_COMP *const cpi,
+                                       MACROBLOCK *const x,
+                                       IntraYTwoPassScreened *const screened,
+                                       uint32_t intra_mode_skip_mask,
+                                       unsigned int intra_ref_frame_cost,
+                                       bool use_angle_delta, BLOCK_SIZE bsize) {
+  const AV1_COMMON *const cm = &cpi->common;
+  const SPEED_FEATURES *const sf = &cpi->sf;
+  const IntraModeCfg *const intra_mode_cfg = &cpi->oxcf.intra_mode_cfg;
+  const MB_MODE_INFO *const mbmi = x->e_mbd.mi[0];
+  IntraModeSearchState *const intra_search_state =
+      &search_state->intra_search_state;
+  const int max_mode_idx = use_angle_delta ? LUMA_MODE_COUNT : INTRA_MODE_END;
+
+  IntraYModeCand best_by_mode[INTRA_MODES];
+  for (int m = 0; m < INTRA_MODES; ++m)
+    best_by_mode[m] =
+        (IntraYModeCand){ INT64_MAX, INT64_MAX, (PREDICTION_MODE)m, 0 };
+  if (use_angle_delta) {
+    for (int d = 0; d < DIRECTIONAL_MODES; ++d) {
+      for (int k = 0; k < TWO_PASS_NUM_ANGLE_DELTAS; ++k)
+        screened->dir_delta_raw_rd[d][k] = INT64_MAX;
+    }
+  }
+  screened->best_raw_model_rd = INT64_MAX;
+
+  for (int mode_idx = 0; mode_idx < max_mode_idx; ++mode_idx) {
+    if (can_skip_intra_y_in_inter(&sf->intra_sf) &&
+        intra_search_state->skip_intra_modes)
+      break;
+    if (prepare_intra_y_mode_in_inter(search_state, cm, sf, intra_mode_cfg, x,
+                                      intra_mode_skip_mask, mode_idx,
+                                      use_angle_delta) == THR_INVALID)
+      continue;
+
+    int64_t this_model_rd = INT64_MAX;
+    if (!av1_screen_intra_y_mode(intra_search_state, cpi, x, &this_model_rd,
+                                 search_state->best_rd, intra_ref_frame_cost,
+                                 bsize))
+      continue;
+
+    if (this_model_rd < screened->best_raw_model_rd)
+      screened->best_raw_model_rd = this_model_rd;
+
+    const PREDICTION_MODE this_mode = mbmi->mode;
+    const int8_t cur_delta = mbmi->angle_delta[PLANE_TYPE_Y];
+    const int64_t this_rank_rd =
+        compute_intra_y_rank_rd(&x->mode_costs, this_model_rd, x->sadperbit,
+                                use_angle_delta, this_mode, bsize, cur_delta);
+    if (av1_is_directional_mode(this_mode) && use_angle_delta) {
+      const int dir_idx = this_mode - V_PRED;
+      const int delta_idx = MAX_ANGLE_DELTA + cur_delta;
+      assert(dir_idx >= 0 && dir_idx < DIRECTIONAL_MODES);
+      assert(delta_idx >= 0 && delta_idx < TWO_PASS_NUM_ANGLE_DELTAS);
+      screened->dir_delta_raw_rd[dir_idx][delta_idx] = this_model_rd;
+    }
+    if (this_rank_rd < best_by_mode[this_mode].rank_rd)
+      best_by_mode[this_mode] =
+          (IntraYModeCand){ this_model_rd, this_rank_rd, this_mode, cur_delta };
+  }
+
+  screened->num_cands = sort_intra_y_cands(best_by_mode, screened->top_cands);
+}
+
+// Evaluates one Pass-2 luma intra candidate. Returns 0 if early-abort signals
+// that remaining intra candidates should be skipped, 1 otherwise.
+static bool eval_intra_y_cand(const AV1_COMP *const cpi, MACROBLOCK *const x,
+                              const IntraYTwoPassEvalCtx *const eval_ctx,
+                              BestIntraModeCand *const best_intra_cand,
+                              bool use_rank0_abort, PREDICTION_MODE mode,
+                              int8_t angle_delta) {
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  MB_MODE_INFO *const mbmi = xd->mi[0];
+  IntraModeSearchState *const intra_search_state = eval_ctx->intra_search_state;
+  const THR_MODES mode_enum =
+      get_prediction_mode_idx(mode, INTRA_FRAME, NONE_FRAME);
+
+  init_mbmi(mbmi, mode, av1_mode_defs[mode_enum].ref_frame, &cpi->common);
+  mbmi->angle_delta[PLANE_TYPE_Y] = angle_delta;
+  x->txfm_search_info.skip_txfm = 0;
+
+  RD_STATS intra_rd_stats_y;
+  int mode_cost_y = 0;
+  int64_t intra_rd_y = INT64_MAX;
+  const int64_t best_rd_thresh = eval_ctx->best_rd_thresh;
+  const int64_t eval_txfm_rd =
+      use_rank0_abort ? scale_rd_q2(best_rd_thresh, RD_SCALE_Q2_125)
+                      : best_rd_thresh;
+  const int is_valid = av1_eval_intra_y_mode_rd(
+      intra_search_state, cpi, x, eval_ctx->ctx, &intra_rd_stats_y, &intra_rd_y,
+      &mode_cost_y, best_rd_thresh, eval_txfm_rd,
+      eval_ctx->intra_ref_frame_cost, eval_ctx->bsize);
+
+  if (!is_valid) {
+    if (use_rank0_abort && eval_txfm_rd < INT64_MAX) {
+      intra_search_state->skip_intra_modes = 1;
+      return 0;
+    }
+    return !(can_skip_intra_y_in_inter(&cpi->sf.intra_sf) &&
+             intra_search_state->skip_intra_modes);
+  }
+
+  if (intra_rd_y < INT64_MAX)
+    adjust_cost(cpi, x, &intra_rd_y, /*is_inter_pred=*/false);
+  const bool accept_cand = !use_rank0_abort || best_rd_thresh == INT64_MAX ||
+                           intra_rd_y <= best_rd_thresh;
+  if (intra_rd_y < eval_ctx->yrd_threshold && accept_cand)
+    update_best_intra_y_mode(best_intra_cand, xd, &intra_rd_stats_y, intra_rd_y,
+                             mode_enum, mode_cost_y, eval_ctx->num_4x4);
+  return true;
+}
+
+// Two-pass Hadamard-screened luma intra search in inter frames:
+// - Stage 1: Top-K distinct base modes within 1.50x raw SATD (level 2 aborts
+//            after i == 0 if RD > 1.25x best_rd).
+// - Stage 2: If intra beats inter, evaluate remaining base modes within 1.75x.
+// - Stage 3: If intra won with a directional mode, evaluate surviving sibling
+//            angle_deltas within 1.25x of the best_intra_cand's raw SATD.
+static void search_intra_y_modes_two_pass(
+    InterModeSearchState *const search_state, const AV1_COMP *const cpi,
+    MACROBLOCK *const x, const PICK_MODE_CONTEXT *const ctx,
+    BestIntraModeCand *const best_intra_cand, int64_t yrd_threshold,
+    uint32_t intra_mode_skip_mask, unsigned int intra_ref_frame_cost,
+    bool use_angle_delta, int num_4x4, BLOCK_SIZE bsize) {
+  const SPEED_FEATURES *const sf = &cpi->sf;
+  IntraModeSearchState *const intra_search_state =
+      &search_state->intra_search_state;
+  const bool allow_skip_intra = can_skip_intra_y_in_inter(&sf->intra_sf);
+  if (allow_skip_intra && intra_search_state->skip_intra_modes) return;
+
+  IntraYTwoPassScreened screened;
+  screen_intra_y_modes_pass1(search_state, cpi, x, &screened,
+                             intra_mode_skip_mask, intra_ref_frame_cost,
+                             use_angle_delta, bsize);
+  if (screened.num_cands == 0) return;
+
+  const bool use_rank0_abort =
+      (sf->intra_sf.two_pass_intra_y_search_in_inter >= 2) && allow_skip_intra;
+  const int pass1_skip_intra_modes = intra_search_state->skip_intra_modes;
+  intra_search_state->skip_intra_modes = 0;
+
+  const IntraYTwoPassEvalCtx eval_ctx = {
+    intra_search_state,
+    ctx,
+    search_state->best_rd,
+    yrd_threshold,
+    intra_ref_frame_cost,
+    num_4x4,
+    bsize,
+  };
+
+  uint16_t mode_evaluated_mask = 0;
+  bool keep_searching = true;
+
+  // Stage 1: Evaluate top-K distinct modes within 1.50x raw SATD.
+  const int64_t satd_thresh_150 =
+      scale_rd_q2(screened.best_raw_model_rd, RD_SCALE_Q2_150);
+  const int base_cand_cap =
+      AOMMIN(screened.num_cands, sf->intra_sf.top_intra_model_count_allowed);
+  for (int i = 0; i < base_cand_cap; ++i) {
+    const IntraYModeCand *const cand = &screened.top_cands[i];
+    if (i > 0 && cand->raw_model_rd > satd_thresh_150) continue;
+    mode_evaluated_mask |= (uint16_t)(1u << cand->mode);
+    if (!eval_intra_y_cand(cpi, x, &eval_ctx, best_intra_cand, cand->mode,
+                           use_rank0_abort && (i == 0), cand->angle_delta)) {
+      keep_searching = false;
+      break;
+    }
+  }
+
+  // Stage 2: If intra beat inter, evaluate remaining base modes within 1.75x.
+  if (keep_searching && best_intra_cand->is_best_y_mode) {
+    const int64_t satd_thresh_175 =
+        scale_rd_q2(screened.best_raw_model_rd, RD_SCALE_Q2_175);
+    for (int i = 0; i < screened.num_cands; ++i) {
+      const IntraYModeCand *const cand = &screened.top_cands[i];
+      if ((mode_evaluated_mask & (1u << cand->mode)) ||
+          cand->raw_model_rd > satd_thresh_175)
+        continue;
+      if (!eval_intra_y_cand(cpi, x, &eval_ctx, best_intra_cand, cand->mode,
+                             /*use_rank0_abort=*/false, cand->angle_delta)) {
+        keep_searching = false;
+        break;
+      }
+    }
+  }
+
+  // Stage 3: Refine surviving sibling angle_deltas within 1.25x of winner.
+  if (keep_searching && best_intra_cand->is_best_y_mode && use_angle_delta &&
+      av1_is_directional_mode(best_intra_cand->mbmi.mode)) {
+    const PREDICTION_MODE best_mode = best_intra_cand->mbmi.mode;
+    const int dir_idx = best_mode - V_PRED;
+    const int8_t evaluated_delta =
+        best_intra_cand->mbmi.angle_delta[PLANE_TYPE_Y];
+    const int delta_idx = MAX_ANGLE_DELTA + evaluated_delta;
+    assert(dir_idx >= 0 && dir_idx < DIRECTIONAL_MODES);
+    assert(delta_idx >= 0 && delta_idx < TWO_PASS_NUM_ANGLE_DELTAS);
+    const int64_t *const dir_raw_rd = screened.dir_delta_raw_rd[dir_idx];
+    const int64_t delta_thresh_125 =
+        scale_rd_q2(dir_raw_rd[delta_idx], RD_SCALE_Q2_125);
+    for (int k = 0; k < TWO_PASS_NUM_ANGLE_DELTAS; ++k) {
+      const int8_t delta = (int8_t)(k - MAX_ANGLE_DELTA);
+      const int64_t raw_rd = dir_raw_rd[k];
+      if (delta == evaluated_delta || raw_rd == INT64_MAX ||
+          raw_rd > delta_thresh_125)
+        continue;
+      if (!eval_intra_y_cand(cpi, x, &eval_ctx, best_intra_cand, best_mode,
+                             /*use_rank0_abort=*/false, delta))
+        break;
+    }
+  }
+
+  intra_search_state->skip_intra_modes |= pass1_skip_intra_modes;
+}
+
 /*!\brief Search intra modes in interframes
  *
  * \ingroup intra_mode_search
@@ -5904,33 +6390,17 @@ static void handle_winner_cand(
  * correspondingly. While x is also modified, it is only used as a temporary
  * buffer, and the final decisions are stored in search_state.
  */
-static inline void search_intra_modes_in_interframe(
+static void search_intra_modes_in_interframe(
     InterModeSearchState *search_state, const AV1_COMP *cpi, MACROBLOCK *x,
     RD_STATS *rd_cost, BLOCK_SIZE bsize, PICK_MODE_CONTEXT *ctx,
     const InterModeSFArgs *sf_args, unsigned int intra_ref_frame_cost,
     int64_t yrd_threshold) {
   const AV1_COMMON *const cm = &cpi->common;
-  const SPEED_FEATURES *const sf = &cpi->sf;
   const IntraModeCfg *const intra_mode_cfg = &cpi->oxcf.intra_mode_cfg;
   MACROBLOCKD *const xd = &x->e_mbd;
   MB_MODE_INFO *const mbmi = xd->mi[0];
-  IntraModeSearchState *intra_search_state = &search_state->intra_search_state;
-
-  int is_best_y_mode_intra = 0;
-  RD_STATS best_intra_rd_stats_y;
-  int64_t best_rd_y = INT64_MAX;
-  int best_mode_cost_y = -1;
-  MB_MODE_INFO best_mbmi = *xd->mi[0];
-  THR_MODES best_mode_enum = THR_INVALID;
-  uint8_t best_tx_type_map[MAX_MIB_SIZE * MAX_MIB_SIZE];
-  const int num_4x4 = bsize_to_num_blk(bsize);
-
-  // Performs luma search
-  int64_t best_model_rd = INT64_MAX;
-  int64_t top_intra_model_rd[TOP_INTRA_MODEL_COUNT];
-  for (int i = 0; i < TOP_INTRA_MODEL_COUNT; i++) {
-    top_intra_model_rd[i] = INT64_MAX;
-  }
+  IntraModeSearchState *const intra_search_state =
+      &search_state->intra_search_state;
 
 #if CONFIG_AV1_HIGHBITDEPTH
   const int allow_larger_intra =
@@ -5939,121 +6409,67 @@ static inline void search_intra_modes_in_interframe(
   const int allow_larger_intra = 0;
 #endif
   if (cpi->oxcf.algo_cfg.sharpness && !allow_larger_intra) {
-    int bh = mi_size_high[bsize];
-    int bw = mi_size_wide[bsize];
+    const int bh = mi_size_high[bsize];
+    const int bw = mi_size_wide[bsize];
     if (bh > 4 || bw > 4) return;
   }
 
+  BestIntraModeCand best_intra_cand;
+  best_intra_cand.is_best_y_mode = false;
+  best_intra_cand.best_rd_y = INT64_MAX;
+  best_intra_cand.mode_cost_y = -1;
+  best_intra_cand.mbmi = *mbmi;
+  best_intra_cand.mode_enum = THR_INVALID;
+  const int num_4x4 = bsize_to_num_blk(bsize);
+
   mbmi->skip_txfm = 0;
+  const bool use_angle_delta =
+      av1_use_angle_delta(bsize) && intra_mode_cfg->enable_angle_delta;
+  const uint32_t intra_mode_skip_mask =
+      sf_args->mode_skip_mask->pred_modes[INTRA_FRAME];
 
-  for (int mode_idx = 0; mode_idx < LUMA_MODE_COUNT; ++mode_idx) {
-    if ((sf->intra_sf.skip_intra_in_interframe ||
-         sf->intra_sf.ml_skip_intra_in_inter) &&
-        search_state->intra_search_state.skip_intra_modes)
-      break;
-    set_y_mode_and_delta_angle(
-        mode_idx, mbmi, sf->intra_sf.prune_luma_odd_delta_angles_in_intra);
-    assert(mbmi->mode < INTRA_MODE_END);
+  if (cpi->sf.intra_sf.two_pass_intra_y_search_in_inter)
+    search_intra_y_modes_two_pass(search_state, cpi, x, ctx, &best_intra_cand,
+                                  yrd_threshold, intra_mode_skip_mask,
+                                  intra_ref_frame_cost, use_angle_delta,
+                                  num_4x4, bsize);
+  else
+    search_intra_y_modes_single_pass(search_state, cpi, x, ctx,
+                                     &best_intra_cand, yrd_threshold,
+                                     intra_mode_skip_mask, intra_ref_frame_cost,
+                                     use_angle_delta, num_4x4, bsize);
 
-    // Use intra_y_mode_mask speed feature to skip intra mode evaluation.
-    if (sf_args->mode_skip_mask->pred_modes[INTRA_FRAME] & (1 << mbmi->mode))
-      continue;
+  if (!best_intra_cand.is_best_y_mode) return;
 
-    const THR_MODES mode_enum =
-        get_prediction_mode_idx(mbmi->mode, INTRA_FRAME, NONE_FRAME);
-    if ((!intra_mode_cfg->enable_smooth_intra ||
-         cpi->sf.intra_sf.disable_smooth_intra) &&
-        (mbmi->mode == SMOOTH_PRED || mbmi->mode == SMOOTH_H_PRED ||
-         mbmi->mode == SMOOTH_V_PRED))
-      continue;
-    if (!intra_mode_cfg->enable_paeth_intra && mbmi->mode == PAETH_PRED)
-      continue;
-    if (av1_is_directional_mode(mbmi->mode) &&
-        !(av1_use_angle_delta(bsize) && intra_mode_cfg->enable_angle_delta) &&
-        mbmi->angle_delta[PLANE_TYPE_Y] != 0)
-      continue;
-    const PREDICTION_MODE this_mode = mbmi->mode;
-
-    assert(av1_mode_defs[mode_enum].ref_frame[0] == INTRA_FRAME);
-    assert(av1_mode_defs[mode_enum].ref_frame[1] == NONE_FRAME);
-    init_mbmi(mbmi, this_mode, av1_mode_defs[mode_enum].ref_frame, cm);
-    x->txfm_search_info.skip_txfm = 0;
-
-    if (this_mode != DC_PRED) {
-      // Only search the oblique modes if the best so far is
-      // one of the neighboring directional modes
-      if ((sf->rt_sf.mode_search_skip_flags & FLAG_SKIP_INTRA_BESTINTER) &&
-          (this_mode >= D45_PRED && this_mode <= PAETH_PRED)) {
-        if (search_state->best_mode_index != THR_INVALID &&
-            search_state->best_mbmode.ref_frame[0] > INTRA_FRAME)
-          continue;
-      }
-      if (sf->rt_sf.mode_search_skip_flags & FLAG_SKIP_INTRA_DIRMISMATCH) {
-        if (conditional_skipintra(
-                this_mode, search_state->intra_search_state.best_intra_mode))
-          continue;
-      }
-    }
-
-    RD_STATS intra_rd_stats_y;
-    int mode_cost_y;
-    int64_t intra_rd_y = INT64_MAX;
-    const int is_luma_result_valid = av1_handle_intra_y_mode(
-        intra_search_state, cpi, x, bsize, intra_ref_frame_cost, ctx,
-        &intra_rd_stats_y, search_state->best_rd, &mode_cost_y, &intra_rd_y,
-        &best_model_rd, top_intra_model_rd);
-
-    if (intra_rd_y < INT64_MAX) {
-      adjust_cost(cpi, x, &intra_rd_y, /*is_inter_pred=*/false);
-    }
-
-    if (is_luma_result_valid && intra_rd_y < yrd_threshold) {
-      is_best_y_mode_intra = 1;
-      if (intra_rd_y < best_rd_y) {
-        best_intra_rd_stats_y = intra_rd_stats_y;
-        best_mode_cost_y = mode_cost_y;
-        best_rd_y = intra_rd_y;
-        best_mbmi = *mbmi;
-        best_mode_enum = mode_enum;
-        av1_copy_array(best_tx_type_map, xd->tx_type_map, num_4x4);
-      }
-    }
-  }
-
-  if (!is_best_y_mode_intra) {
-    return;
-  }
-
-  assert(best_rd_y < INT64_MAX);
+  assert(best_intra_cand.best_rd_y < INT64_MAX);
 
   // Restores the best luma mode
-  *mbmi = best_mbmi;
-  av1_copy_array(xd->tx_type_map, best_tx_type_map, num_4x4);
+  *mbmi = best_intra_cand.mbmi;
+  av1_copy_array(xd->tx_type_map, best_intra_cand.tx_type_map, num_4x4);
 
   // Performs chroma search
   RD_STATS intra_rd_stats, intra_rd_stats_uv;
   av1_init_rd_stats(&intra_rd_stats);
   av1_init_rd_stats(&intra_rd_stats_uv);
+  RD_STATS *const best_rd_stats_y = &best_intra_cand.rd_stats_y;
   const int num_planes = av1_num_planes(cm);
   if (num_planes > 1) {
     const int intra_uv_mode_valid = av1_search_intra_uv_modes_in_interframe(
-        intra_search_state, cpi, x, bsize, &intra_rd_stats,
-        &best_intra_rd_stats_y, &intra_rd_stats_uv, search_state->best_rd);
+        intra_search_state, cpi, x, bsize, &intra_rd_stats, best_rd_stats_y,
+        &intra_rd_stats_uv, search_state->best_rd);
 
-    if (!intra_uv_mode_valid) {
-      return;
-    }
+    if (!intra_uv_mode_valid) return;
   }
 
   // Merge the luma and chroma rd stats
-  assert(best_mode_cost_y >= 0);
-  intra_rd_stats.rate = best_intra_rd_stats_y.rate + best_mode_cost_y;
+  assert(best_intra_cand.mode_cost_y >= 0);
+  intra_rd_stats.rate = best_rd_stats_y->rate + best_intra_cand.mode_cost_y;
   if (!xd->lossless[mbmi->segment_id] && block_signals_txsize(bsize)) {
     // av1_pick_uniform_tx_size_type_yrd above includes the cost of the tx_size
     // in the tokenonly rate, but for intra blocks, tx_size is always coded
     // (prediction granularity), so we account for it in the full rate,
     // not the tokenonly rate.
-    best_intra_rd_stats_y.rate -= tx_size_cost(x, bsize, mbmi->tx_size);
+    best_rd_stats_y->rate -= tx_size_cost(x, bsize, mbmi->tx_size);
   }
 
   const ModeCosts *mode_costs = &x->mode_costs;
@@ -6068,7 +6484,7 @@ static inline void search_intra_modes_in_interframe(
 
   // Intra block is always coded as non-skip
   intra_rd_stats.skip_txfm = 0;
-  intra_rd_stats.dist = best_intra_rd_stats_y.dist + intra_rd_stats_uv.dist;
+  intra_rd_stats.dist = best_rd_stats_y->dist + intra_rd_stats_uv.dist;
   // Add in the cost of the no skip flag.
   const int skip_ctx = av1_get_skip_txfm_context(xd);
   intra_rd_stats.rate += mode_costs->skip_txfm_cost[skip_ctx][0];
@@ -6093,13 +6509,13 @@ static inline void search_intra_modes_in_interframe(
   // Collect mode stats for multiwinner mode processing
   const int txfm_search_done = 1;
   store_winner_mode_stats(
-      cpi, x, mbmi, &intra_rd_stats, &best_intra_rd_stats_y, &intra_rd_stats_uv,
-      best_mode_enum, NULL, bsize, intra_rd_stats.rdcost,
+      cpi, x, mbmi, &intra_rd_stats, best_rd_stats_y, &intra_rd_stats_uv,
+      best_intra_cand.mode_enum, NULL, bsize, intra_rd_stats.rdcost,
       cpi->sf.winner_mode_sf.multi_winner_mode_type, txfm_search_done);
   if (intra_rd_stats.rdcost < search_state->best_rd) {
     update_search_state(cpi, search_state, rd_cost, ctx, &intra_rd_stats,
-                        &best_intra_rd_stats_y, &intra_rd_stats_uv,
-                        best_mode_enum, x, txfm_search_done);
+                        best_rd_stats_y, &intra_rd_stats_uv,
+                        best_intra_cand.mode_enum, x, txfm_search_done);
   }
 }
 

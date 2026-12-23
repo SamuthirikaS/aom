@@ -78,6 +78,72 @@ typedef struct IntraModeSearchState {
 #pragma GCC visibility push(hidden)
 #endif
 
+/*!\brief Screen a luma intra-mode in inter frames via Hadamard model RD.
+ *
+ * \ingroup intra_mode_search
+ * \callgraph
+ * \callergraph
+ * Checks known mode header RD against \c best_rd (setting
+ * \c intra_search_state->skip_intra_modes if exceeded), lazily builds and
+ * applies the HoG directional pruning mask, and computes the Hadamard
+ * intra_model_rd() score.
+ *
+ * \param[in,out]    intra_search_state Structure to intra search state.
+ * \param[in]        cpi                Top-level encoder structure.
+ * \param[in,out]    x                  Pointer to structure holding all the
+ *                                      data for the current macroblock.
+ * \param[out]       model_rd           Hadamard model RD score for the mode.
+ * \param[in]        best_rd            Best RD seen for this block so far.
+ * \param[in]        ref_frame_cost     The entropy cost for signaling that the
+ *                                      current ref frame is an intra frame.
+ * \param[in]        bsize              Current partition block size.
+ *
+ * \return Returns 1 if the candidate passes screening and writes its model RD
+ * to \c *model_rd; returns 0 if pruned.
+ */
+int av1_screen_intra_y_mode(IntraModeSearchState *const intra_search_state,
+                            const AV1_COMP *const cpi, MACROBLOCK *const x,
+                            int64_t *const model_rd, int64_t best_rd,
+                            unsigned int ref_frame_cost, BLOCK_SIZE bsize);
+
+/*!\brief Evaluate full transform RD for a luma intra-mode in inter frames.
+ *
+ * \ingroup intra_mode_search
+ * \callgraph
+ * \callergraph
+ * Runs uniform transform size/type RD search capped at \c txfm_best_rd,
+ * evaluates filter intra modes for DC_PRED (anchored to \c best_rd), computes
+ * the full luma RD cost \c *rd_y, and sets
+ * \c intra_search_state->skip_intra_modes when \c *rd_y exceeds
+ * 1.25 * \c best_rd.
+ *
+ * \param[in,out]    intra_search_state Structure to intra search state.
+ * \param[in]        cpi                Top-level encoder structure.
+ * \param[in,out]    x                  Pointer to structure holding all the
+ *                                      data for the current macroblock.
+ * \param[in]        ctx                Structure to hold the number of 4x4 blks
+ *                                      to copy tx_type and txfm_skip arrays.
+ * \param[out]       rd_stats_y         Struct to keep track of the current
+ *                                      intra-mode's rd_stats (luma only).
+ * \param[out]       rd_y               The rdcost of the chosen mode.
+ * \param[out]       mode_cost_y        The cost needed to signal the current
+ *                                      intra mode.
+ * \param[in]        best_rd            Best RD seen for this block so far.
+ * \param[in]        txfm_best_rd       Transform RD search cap for this mode.
+ * \param[in]        ref_frame_cost     The entropy cost for signaling that the
+ *                                      current ref frame is an intra frame.
+ * \param[in]        bsize              Current partition block size.
+ *
+ * \return Returns 1 if a valid luma RD result is produced; 0 otherwise.
+ */
+int av1_eval_intra_y_mode_rd(IntraModeSearchState *const intra_search_state,
+                             const AV1_COMP *const cpi, MACROBLOCK *const x,
+                             const PICK_MODE_CONTEXT *const ctx,
+                             RD_STATS *const rd_stats_y, int64_t *const rd_y,
+                             int *const mode_cost_y, int64_t best_rd,
+                             int64_t txfm_best_rd, unsigned int ref_frame_cost,
+                             BLOCK_SIZE bsize);
+
 /*!\brief Evaluate a given luma intra-mode for inter frames.
  *
  * \ingroup intra_mode_search
