@@ -5520,8 +5520,8 @@ static AOM_FORCE_INLINE int skip_inter_mode(
     }
   }
 
-  // Skip NEW_NEARMV and NEAR_NEWMV extended compound modes
-  if (sf->inter_sf.skip_ext_comp_nearmv_mode &&
+  // Skip NEW_NEARMV and NEAR_NEWMV extended compound modes unconditionally.
+  if (sf->inter_sf.skip_ext_comp_nearmv_mode >= 2 &&
       (this_mode == NEW_NEARMV || this_mode == NEAR_NEWMV)) {
     return 1;
   }
@@ -5536,6 +5536,20 @@ static AOM_FORCE_INLINE int skip_inter_mode(
     if (skip_compound_using_best_single_mode_ref(
             this_mode, ref_frames, args->search_state->best_single_mode,
             sf->inter_sf.prune_comp_using_best_single_mode_ref))
+      return 1;
+  }
+
+  // Skip NEW_NEARMV and NEAR_NEWMV if a zero-residual winner is already found
+  // or compound modes evaluated so far are not competitive with single-ref RD.
+  if (sf->inter_sf.skip_ext_comp_nearmv_mode == 1 &&
+      (this_mode == NEW_NEARMV || this_mode == NEAR_NEWMV)) {
+    const InterModeSearchState *const st = args->search_state;
+    if (st->best_mode_skippable) return 1;
+    const int64_t best_comp_rd = st->best_pred_rd[COMPOUND_REFERENCE];
+    const int64_t best_single_rd = st->best_pred_rd[SINGLE_REFERENCE];
+    if (best_single_rd < INT64_MAX &&
+        (best_comp_rd == INT64_MAX ||
+         (best_comp_rd >> 4) * 15 > best_single_rd))
       return 1;
   }
 
