@@ -5520,8 +5520,8 @@ static AOM_FORCE_INLINE int skip_inter_mode(
     }
   }
 
-  // Skip NEW_NEARMV and NEAR_NEWMV extended compound modes
-  if (sf->inter_sf.skip_ext_comp_nearmv_mode &&
+  // Skip NEW_NEARMV and NEAR_NEWMV extended compound modes unconditionally.
+  if (sf->inter_sf.skip_ext_comp_nearmv_mode >= 2 &&
       (this_mode == NEW_NEARMV || this_mode == NEAR_NEWMV)) {
     return 1;
   }
@@ -5536,6 +5536,16 @@ static AOM_FORCE_INLINE int skip_inter_mode(
     if (skip_compound_using_best_single_mode_ref(
             this_mode, ref_frames, args->search_state->best_single_mode,
             sf->inter_sf.prune_comp_using_best_single_mode_ref))
+      return 1;
+  }
+
+  // Skip NEW_NEARMV and NEAR_NEWMV when the fixed NEAR reference frame fails
+  // the single-ref RD cutoff (ref_frame_rd[0] = 1.10 * best_single_ref_rd).
+  if (sf->inter_sf.skip_ext_comp_nearmv_mode == 1 &&
+      (this_mode == NEW_NEARMV || this_mode == NEAR_NEWMV)) {
+    const MV_REFERENCE_FRAME near_ref =
+        (this_mode == NEW_NEARMV) ? second_ref_frame : ref_frame;
+    if (args->top_ref_ready && ref_frame_rd[near_ref] > ref_frame_rd[0])
       return 1;
   }
 
