@@ -5072,9 +5072,10 @@ enum {
   REF_FILTER_FORCE_SKIP_MM = 3,  // Force skip motion mode; bypass mode cache
                                  // and NEARMV neighbor-pruning checks.
   REF_FILTER_STATUS_MASK = 0x03,
-  // Bit flags [3:2]: neighbor-pruning flags.
+  // Bit flags [4:2]: neighbor-pruning flags.
   REF_FILTER_NEARMV_SKIP = 0x04,    // Prune NEARMV/NEAR_NEARMV if best_rd set.
   REF_FILTER_EXT_COMP_SKIP = 0x08,  // Prune extended compound modes.
+  REF_FILTER_EXT_COMP_NEARMV_SKIP = 0x10,  // Prune NEW_NEARMV / NEAR_NEWMV.
 };
 /*!\endcond */
 
@@ -5178,6 +5179,9 @@ static inline void init_inter_mode_loop_filters(
   // av1_mode_defs only contains the COMP_REFS explicitly signaled compound
   // pairs; the remaining skip-mode-only pairs are never checked here.
   const int ext_comp_thresh = sf->inter_sf.prune_ext_comp_using_neighbors;
+  const int ext_comp_nearmv_thresh =
+      (sf->inter_sf.skip_ext_comp_nearmv_mode == 1) ? AOMMAX(2, ext_comp_thresh)
+                                                    : 0;
   for (int ref_type = REF_FRAMES; ref_type < REF_FRAMES + COMP_REFS;
        ++ref_type) {
     const MV_REFERENCE_FRAME *const rf = ref_frame_map[ref_type - REF_FRAMES];
@@ -5202,13 +5206,18 @@ static inline void init_inter_mode_loop_filters(
       }
       if (ext_comp_thresh >= 3) {
         flags |= REF_FILTER_EXT_COMP_SKIP;
-      } else if (ext_comp_thresh > 0) {
+      } else if (ext_comp_thresh > 0 || ext_comp_nearmv_thresh > 0) {
         int is_ref_match[2] = { 0, 0 };
         if (xd->left_available)
           match_ref_frame(xd->left_mbmi, rf, is_ref_match);
         if (xd->up_available) match_ref_frame(xd->above_mbmi, rf, is_ref_match);
-        if (is_ref_match[0] + is_ref_match[1] < ext_comp_thresh) {
+        const int track_ref_match = is_ref_match[0] + is_ref_match[1];
+        if (ext_comp_thresh > 0 && track_ref_match < ext_comp_thresh) {
           flags |= REF_FILTER_EXT_COMP_SKIP;
+        }
+        if (ext_comp_nearmv_thresh > 0 &&
+            track_ref_match < ext_comp_nearmv_thresh) {
+          flags |= REF_FILTER_EXT_COMP_NEARMV_SKIP;
         }
       }
     }
@@ -5520,8 +5529,11 @@ static AOM_FORCE_INLINE int skip_inter_mode(
     }
   }
 
-  // Skip NEW_NEARMV and NEAR_NEWMV extended compound modes
-  if (sf->inter_sf.skip_ext_comp_nearmv_mode &&
+  // Skip NEW_NEARMV and NEAR_NEWMV extended compound modes unconditionally
+  // (level >= 2) or when fewer than 2 refs match above/left neighbors
+  // (level == 1, precomputed in REF_FILTER_EXT_COMP_NEARMV_SKIP).
+  if ((sf->inter_sf.skip_ext_comp_nearmv_mode >= 2 ||
+       (filter & REF_FILTER_EXT_COMP_NEARMV_SKIP)) &&
       (this_mode == NEW_NEARMV || this_mode == NEAR_NEWMV)) {
     return 1;
   }
