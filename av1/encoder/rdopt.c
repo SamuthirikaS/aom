@@ -5520,10 +5520,18 @@ static AOM_FORCE_INLINE int skip_inter_mode(
     }
   }
 
-  // Skip NEW_NEARMV and NEAR_NEWMV extended compound modes
+  // Skip NEW_NEARMV and NEAR_NEWMV extended compound modes.
+  // Level 1: skip unless the ref pair consists of the nearest past and nearest
+  //          future reference frames.
+  // Level 2: skip unconditionally.
   if (sf->inter_sf.skip_ext_comp_nearmv_mode &&
       (this_mode == NEW_NEARMV || this_mode == NEAR_NEWMV)) {
-    return 1;
+    if (sf->inter_sf.skip_ext_comp_nearmv_mode >= 2 ||
+        !has_closest_ref_frames(ref_frames,
+                                cpi->ref_frame_dist_info.nearest_past_ref,
+                                cpi->ref_frame_dist_info.nearest_future_ref)) {
+      return 1;
+    }
   }
 
   if (comp_pred && (filter & REF_FILTER_EXT_COMP_SKIP) &&

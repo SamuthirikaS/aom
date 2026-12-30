@@ -906,7 +906,11 @@ static void set_good_speed_feature_framesize_dependent(
       sf->inter_sf.disable_interintra_wedge_var_thresh = UINT_MAX;
     }
 
-    if (is_480p_or_lesser) sf->inter_sf.skip_ext_comp_nearmv_mode = 1;
+    if (is_480p_or_lesser) {
+      sf->inter_sf.skip_ext_comp_nearmv_mode = 2;
+    } else {
+      sf->inter_sf.skip_ext_comp_nearmv_mode = boosted ? 0 : 1;
+    }
 
     if (is_720p_or_larger) {
       sf->inter_sf.limit_inter_mode_cands = is_lf_frame ? 1 : 0;
@@ -965,7 +969,7 @@ static void set_good_speed_feature_framesize_dependent(
     sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_TPL] = SUBPEL_TREE_PRUNED;
     sf->inter_sf.enable_fast_wedge_mask_search = 1;
     sf->inter_sf.skip_newmv_in_drl = 4;
-    sf->inter_sf.skip_ext_comp_nearmv_mode = 1;
+    sf->inter_sf.skip_ext_comp_nearmv_mode = 2;
     sf->inter_sf.limit_inter_mode_cands = is_lf_frame ? 3 : 0;
     sf->inter_sf.disable_interinter_wedge_newmv_search = boosted ? 0 : 1;
     sf->tx_sf.tx_type_search.winner_mode_tx_type_pruning =
